@@ -31,6 +31,18 @@ export interface ThreadMessage {
 
 export type ListingStatus = "listed" | "pending" | "sold";
 
+export type ListingCondition = "new" | "used_like_new" | "used_good" | "used_fair";
+
+export interface ListingFormInput {
+  title: string;
+  price: number;
+  category: string;
+  condition: ListingCondition;
+  description: string | null;
+  location: string | null;
+  photoPaths: string[];
+}
+
 export interface BrowserAdapter {
   getSessionStatus(opts?: { includeScreenshot?: boolean }): Promise<SessionStatus>;
   listThreads(opts?: { limit?: number }): Promise<ThreadSummary[]>;
@@ -40,6 +52,10 @@ export interface BrowserAdapter {
   ): Promise<{ thread: Partial<ThreadSummary>; messages: ThreadMessage[] }>;
   sendMessage(threadId: string, text: string, opts?: { threadUrl?: string }): Promise<void>;
   markListingStatus(listingUrl: string, status: ListingStatus): Promise<void>;
+  /** Fill the create form and screenshot it. Never publishes. */
+  previewListingForm(input: ListingFormInput): Promise<{ screenshot_base64: string }>;
+  /** A null URL means published, but the new listing could not be identified. */
+  publishListing(input: ListingFormInput): Promise<{ fb_listing_url: string | null }>;
   close(): Promise<void>;
 }
 
@@ -56,6 +72,16 @@ export class NotAuthenticatedError extends Error {
 
 export class SendError extends Error {
   override name = "SendError";
+  constructor(
+    message: string,
+    readonly delivery: "not_sent" | "unknown",
+  ) {
+    super(message);
+  }
+}
+
+export class PublishError extends Error {
+  override name = "PublishError";
   constructor(
     message: string,
     readonly delivery: "not_sent" | "unknown",
@@ -98,10 +124,37 @@ const LISTING_BUTTONS: Record<ListingStatus, RegExp> = {
 };
 const CONFIRM_BUTTON = /^(confirm|yes|done|ok|mark( as (sold|pending|available))?)$/i;
 
+const CREATE_URL = "https://www.facebook.com/marketplace/create/item";
+const SELLING_URL = "https://www.facebook.com/marketplace/you/selling";
+const SELLING_PATH = /^\/marketplace\/you\/selling\/?$/;
+const FILE_INPUT = 'input[type="file"]';
+const FORM_LABELS = {
+  title: /^title/i,
+  price: /^price/i,
+  category: /^category/i,
+  condition: /^condition/i,
+  description: /^description/i,
+  location: /^location/i,
+  moreDetails: /^more details/i,
+  next: /^next$/i,
+  publish: /^publish$/i,
+};
+
+export const CONDITION_LABELS: Record<ListingCondition, string> = {
+  new: "New",
+  used_like_new: "Used - Like New",
+  used_good: "Used - Good",
+  used_fair: "Used - Fair",
+};
+
 const ACTION_TIMEOUT_MS = 15_000;
 const NAVIGATION_TIMEOUT_MS = 30_000;
 const POLL_MS = 500;
 const POLLS = ACTION_TIMEOUT_MS / POLL_MS;
+// Photo uploads and the publish confirmation take longer than a click.
+const SLOW_POLLS = 30_000 / POLL_MS;
+// The selling page may have no listings at all, so this wait is short.
+const LINK_POLLS = 5_000 / POLL_MS;
 const MAX_TYPING_MS = 30_000;
 // Each chunk is one `pressSequentially` call, so it must finish well inside ACTION_TIMEOUT_MS.
 const TYPING_CHUNKS = /\S{1,50}\s{0,50}|\s{1,50}/gu;
@@ -259,6 +312,48 @@ export function errorText(error: unknown): string {
   return (message.split("\n")[0] ?? "").slice(0, 300);
 }
 
+export const formatPrice = (price: number): string =>
+  price.toLocaleString("en-US", { useGrouping: false, maximumFractionDigits: 2 });
+
+/** Whether a price field shows exactly this number, however it was formatted. */
+export function priceMatches(fieldValue: string, price: number): boolean {
+  const plain = fieldValue.replace(/[\p{Sc}\p{Cf},\s]/gu, "");
+  return /^\d+(\.\d+)?$/.test(plain) && Number(plain) === price;
+}
+
+export function exactName(label: string): RegExp {
+  return new RegExp(`^\\s*${label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "i");
+}
+
+export interface PageLink {
+  href: string | null;
+  text: string;
+}
+
+function listingsById(links: PageLink[]): Map<string, { url: string; text: string }> {
+  const found = new Map<string, { url: string; text: string }>();
+  for (const link of links) {
+    const url = link.href ? parseListingUrl(parseUrl(link.href)?.href ?? "") : null;
+    if (url) found.set(url, { url, text: `${found.get(url)?.text ?? ""} ${link.text}` });
+  }
+  return found;
+}
+
+/**
+ * The listing that appeared since `beforeIds` (canonical item URLs) was taken, or null unless exactly one did
+ * and it shows the title. A wrong URL would let `mark_status` change another listing.
+ */
+export function newListingUrl(beforeIds: ReadonlySet<string>, links: PageLink[], title: string): string | null {
+  if (beforeIds.size === 0) return null;
+  const fresh = [...listingsById(links)].filter(([id]) => !beforeIds.has(id));
+  const only = fresh.length === 1 ? fresh[0]![1] : null;
+  return only && collapse(only.text).toLowerCase().includes(collapse(title).toLowerCase()) ? only.url : null;
+}
+
+const singleLine = (text: string) => text.replace(/[\r\n]+/g, " ");
+
+const isReady = async (button: Locator) => (await button.isVisible()) && (await button.isEnabled());
+
 // --- Playwright adapter ---
 
 export interface LaunchOptions {
@@ -357,13 +452,20 @@ export class PlaywrightBrowserAdapter implements BrowserAdapter {
     return url;
   }
 
-  /** Poll until `probe` returns something; otherwise a sign-in error or a LayoutError. */
-  private async poll<T>(page: Page, what: string, probe: () => Promise<T | null>): Promise<T> {
-    for (let attempt = 0; attempt < POLLS; attempt++) {
+  /** Poll until `probe` returns something, or null after the last attempt. */
+  private async waitFor<T>(page: Page, probe: () => Promise<T | null>, attempts = POLLS): Promise<T | null> {
+    for (let attempt = 0; attempt < attempts; attempt++) {
       const result = await probe();
       if (result !== null) return result;
       await page.waitForTimeout(POLL_MS);
     }
+    return null;
+  }
+
+  /** Poll until `probe` returns something; otherwise a sign-in error or a LayoutError. */
+  private async poll<T>(page: Page, what: string, probe: () => Promise<T | null>, attempts = POLLS): Promise<T> {
+    const result = await this.waitFor(page, probe, attempts);
+    if (result !== null) return result;
     await this.assertSignedIn(page);
     throw new LayoutError(`could not find ${what}; the Facebook layout may have changed`);
   }
@@ -533,6 +635,163 @@ export class PlaywrightBrowserAdapter implements BrowserAdapter {
         }
         return (await state()) === status ? true : null;
       });
+    });
+  }
+
+  /** Click the first visible match once it shows up. */
+  private async choose(page: Page, option: Locator, failure: string): Promise<void> {
+    const found = await this.waitFor(page, async () => ((await option.isVisible()) ? true : null));
+    if (!found) {
+      await this.assertSignedIn(page);
+      throw new Error(failure);
+    }
+    await option.click();
+  }
+
+  private button(page: Page, name: RegExp): Locator {
+    return page.getByRole("button", { name }).first();
+  }
+
+  /** Open the create form and fill it. Clicks neither Next nor Publish. */
+  private async fillListingForm(page: Page, input: ListingFormInput): Promise<void> {
+    await this.open(page, CREATE_URL);
+    await page.locator(FILE_INPUT).first().setInputFiles(input.photoPaths);
+
+    const textbox = (name: RegExp) => page.getByRole("textbox", { name }).first();
+    const combobox = (name: RegExp) => page.getByRole("combobox", { name }).first();
+
+    const title = singleLine(input.title);
+    await textbox(FORM_LABELS.title).fill(title);
+    if ((await textbox(FORM_LABELS.title).inputValue()) !== title) {
+      throw new Error("the title field does not match the draft; it may be too long");
+    }
+    await textbox(FORM_LABELS.price).fill(formatPrice(input.price));
+    if (!priceMatches(await textbox(FORM_LABELS.price).inputValue(), input.price)) {
+      throw new Error("the price field does not match the draft");
+    }
+
+    const pick = async (field: RegExp, value: string, failure: string) => {
+      await combobox(field).click();
+      const name = exactName(value);
+      const option = page.getByRole("option", { name }).or(page.getByRole("button", { name })).first();
+      await this.choose(page, option, failure);
+    };
+    await pick(FORM_LABELS.category, input.category, `category not offered by Facebook: ${input.category}`);
+    const condition = CONDITION_LABELS[input.condition];
+    await pick(FORM_LABELS.condition, condition, `condition not offered by Facebook: ${condition}`);
+
+    if (input.description !== null) {
+      const description = textbox(FORM_LABELS.description);
+      if (!(await description.isVisible())) await this.button(page, FORM_LABELS.moreDetails).click();
+      await description.fill(input.description);
+    }
+    if (input.location !== null) {
+      const location = singleLine(input.location);
+      await combobox(FORM_LABELS.location).fill(location);
+      await this.choose(page, page.getByRole("option").first(), `no location suggestion for: ${location}`);
+    }
+
+    // Also waits for the photo uploads.
+    const next = this.button(page, FORM_LABELS.next);
+    const publish = this.button(page, FORM_LABELS.publish);
+    await this.poll(
+      page,
+      "an enabled Next or Publish button",
+      async () => ((await isReady(next)) || (await isReady(publish)) ? true : null),
+      SLOW_POLLS,
+    );
+  }
+
+  private async pageLinks(page: Page): Promise<PageLink[]> {
+    return page.getByRole("link").evaluateAll((elements) =>
+      elements.map((element) => ({
+        href: element.getAttribute("href"),
+        text: element.getAttribute("aria-label") || (element as HTMLElement).innerText,
+      })),
+    );
+  }
+
+  /** The listings on the selling page, once two reads in a row agree. Empty when none show up. */
+  private async sellingIds(page: Page): Promise<Set<string>> {
+    let previous = "";
+    const ids = await this.waitFor(
+      page,
+      async () => {
+        const found = [...listingsById(await this.pageLinks(page)).keys()];
+        const key = found.sort().join(" ");
+        const stable = found.length > 0 && key === previous;
+        previous = key;
+        return stable ? new Set(found) : null;
+      },
+      LINK_POLLS,
+    );
+    return ids ?? new Set();
+  }
+
+  previewListingForm(input: ListingFormInput): Promise<{ screenshot_base64: string }> {
+    return this.run(async (page) => {
+      await this.fillListingForm(page, input);
+      const screenshot = await page.screenshot({ type: "png", fullPage: true });
+      return { screenshot_base64: screenshot.toString("base64") };
+    });
+  }
+
+  publishListing(input: ListingFormInput): Promise<{ fb_listing_url: string | null }> {
+    return this.mutex.run(async () => {
+      if (this.closed) throw new PublishError("browser is shutting down", "not_sent");
+      let page: Page;
+      let publish: Locator;
+      let before: Set<string>;
+      try {
+        page = await this.page();
+        await this.open(page, SELLING_URL);
+        before = await this.sellingIds(page);
+        await this.fillListingForm(page, input);
+        const next = this.button(page, FORM_LABELS.next);
+        publish = this.button(page, FORM_LABELS.publish);
+        await this.poll(page, "the Publish button", async () => {
+          if (await isReady(publish)) return true;
+          if (await isReady(next)) await next.click();
+          return null;
+        });
+      } catch (error) {
+        if (error instanceof NotAuthenticatedError) throw error;
+        throw new PublishError(errorText(error), "not_sent");
+      }
+
+      // From here on the listing may be live, so never retry.
+      let landed: string | null;
+      try {
+        await publish.click();
+        landed = await this.poll(
+          page,
+          "the publish confirmation",
+          async () => {
+            const url = page.url();
+            const item = parseListingUrl(url);
+            if (item) return item;
+            return isFacebookUrl(url) && SELLING_PATH.test(parseUrl(url)!.pathname) ? url : null;
+          },
+          SLOW_POLLS,
+        );
+      } catch (error) {
+        throw new PublishError(errorText(error), "unknown");
+      }
+
+      const direct = parseListingUrl(landed);
+      if (direct) return { fb_listing_url: direct };
+      // Published: a failed lookup only loses the URL.
+      try {
+        if (before.size === 0) return { fb_listing_url: null };
+        const found = await this.waitFor(
+          page,
+          async () => newListingUrl(before, await this.pageLinks(page), input.title),
+          LINK_POLLS,
+        );
+        return { fb_listing_url: found };
+      } catch {
+        return { fb_listing_url: null };
+      }
     });
   }
 

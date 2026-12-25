@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   classifyPageState,
+  exactName,
+  formatPrice,
+  newListingUrl,
+  priceMatches,
+  PublishError,
+  type ListingFormInput,
   LayoutError,
   Mutex,
   NotAuthenticatedError,
@@ -306,5 +312,159 @@ describe("markListingStatus", () => {
   it("fails loudly without the buttons or with a bad URL", async () => {
     await expect(setup().adapter.markListingStatus(url, "sold")).rejects.toThrow(LayoutError);
     await expect(setup().adapter.markListingStatus("https://evil.example/", "sold")).rejects.toThrow("invalid");
+  });
+});
+
+const FORM: ListingFormInput = {
+  title: "Blue chair",
+  price: 1500,
+  category: "Furniture",
+  condition: "used_good",
+  description: "Solid",
+  location: "Example City",
+  photoPaths: ["/p/1.jpg", "/p/2.jpg"],
+};
+const itemUrl = (id: number) => `https://www.facebook.com/marketplace/item/${id}/`;
+const link = (id: number, text = "Blue chair") => ({ href: `/marketplace/item/${id}/?ref=x`, label: null, text });
+const SELLING = "https://www.facebook.com/marketplace/you/selling";
+const clicked = (fb: FakeFacebook) => fb.actions.filter((a) => /^click form (Next|Publish)/.test(a));
+
+describe("listing helpers", () => {
+  it("formats and compares prices", () => {
+    expect(formatPrice(1500)).toBe("1500");
+    expect(formatPrice(12.5)).toBe("12.5");
+    expect(formatPrice(1e21)).not.toContain("e");
+    for (const shown of ["1500", "$1,500", "₪ 1,500", "1,500.00 €"]) expect(priceMatches(shown, 1500)).toBe(true);
+    for (const shown of ["", "150", "1.500", "abc"]) expect(priceMatches(shown, 1500)).toBe(false);
+  });
+
+  it("matches labels exactly", () => {
+    expect(exactName("Used - Good").test("used - good")).toBe(true);
+    expect(exactName("New").test("Like New")).toBe(false);
+    expect(exactName("A+ (b)").test("A+ (b)")).toBe(true);
+  });
+
+  it("identifies only an unambiguous new listing", () => {
+    const before = new Set([itemUrl(1)]);
+    const old = link(1);
+    expect(newListingUrl(before, [old, link(2)], "Blue chair")).toBe(itemUrl(2));
+    expect(newListingUrl(before, [old], "Blue chair")).toBeNull();
+    expect(newListingUrl(before, [old, link(2, "Lamp")], "Blue chair")).toBeNull();
+    expect(newListingUrl(before, [link(2), link(3)], "Blue chair")).toBeNull();
+    expect(newListingUrl(new Set(), [link(2)], "Blue chair")).toBeNull();
+  });
+});
+
+describe("previewListingForm", () => {
+  it("fills the form and screenshots it without Next or Publish", async () => {
+    const { fb, adapter } = setup((f) => (f.descriptionHidden = true));
+    await expect(adapter.previewListingForm(FORM)).resolves.toEqual({
+      screenshot_base64: Buffer.from("png").toString("base64"),
+    });
+    expect(fb.files).toEqual(FORM.photoPaths);
+    expect(fb.fields).toEqual({
+      Title: "Blue chair",
+      Price: "1500",
+      Category: "Furniture",
+      Condition: "Used - Good",
+      Description: "Solid",
+      Location: "Example City",
+    });
+    expect(fb.actions).toContain("click form More details");
+    expect(clicked(fb)).toEqual([]);
+  });
+
+  it("skips an empty description and location", async () => {
+    const { fb, adapter } = setup();
+    await adapter.previewListingForm({ ...FORM, description: null, location: null });
+    expect(Object.keys(fb.fields)).toEqual(["Title", "Price", "Category", "Condition"]);
+  });
+
+  it.each([
+    ["signed out", (f: FakeFacebook) => (f.signedIn = false)],
+    ["at a checkpoint", (f: FakeFacebook) => (f.headings = ["Security check"])],
+  ])("uploads nothing when %s", async (_name, configure) => {
+    const { fb, adapter } = setup(configure);
+    await expect(adapter.previewListingForm(FORM)).rejects.toThrow(NotAuthenticatedError);
+    expect(fb.files).toEqual([]);
+  });
+
+  it.each([
+    ["category not offered", (f: FakeFacebook) => (f.categories = ["Toys"])],
+    ["no location suggestion", (f: FakeFacebook) => (f.locations = [])],
+    ["price field", (f: FakeFacebook) => (f.transform = (k, v) => (k === "Price" ? "15" : v))],
+    ["title field", (f: FakeFacebook) => (f.transform = (k, v) => (k === "Title" ? v.slice(0, 4) : v))],
+    ["Next or Publish", (f: FakeFacebook) => (f.uploaded = false)],
+  ])("raises: %s", async (message, configure) => {
+    const { adapter } = setup(configure);
+    await expect(adapter.previewListingForm(FORM)).rejects.toThrow(message);
+  });
+});
+
+describe("publishListing", () => {
+  it("clicks Next and Publish once and takes the URL from the redirect", async () => {
+    const { fb, adapter } = setup();
+    await expect(adapter.publishListing(FORM)).resolves.toEqual({ fb_listing_url: itemUrl(500) });
+    expect(clicked(fb)).toEqual(["click form Next", "click form Publish"]);
+  });
+
+  const toSelling = (after: ReturnType<typeof link>[], before = [link(1)]) => (f: FakeFacebook) => {
+    f.links = before;
+    f.onPublish = () => {
+      f.url = SELLING;
+      f.links = after;
+    };
+  };
+
+  it.each([
+    ["a new link", toSelling([link(1), link(2)]), itemUrl(2)],
+    ["only the old same-title link", toSelling([link(1)]), null],
+    ["two new links", toSelling([link(1), link(2), link(3)]), null],
+    ["an empty snapshot", toSelling([link(2)], []), null],
+  ])("handles %s on the selling page", async (_name, configure, url) => {
+    const { adapter } = setup(configure);
+    await expect(adapter.publishListing(FORM)).resolves.toEqual({ fb_listing_url: url });
+  });
+
+  const failure = async (configure: (f: FakeFacebook) => void) => {
+    const { fb, adapter } = setup(configure);
+    const error = await adapter.publishListing(FORM).catch((e: unknown) => e);
+    return { fb, error: error as PublishError };
+  };
+
+  it.each([
+    ["a missing category", (f: FakeFacebook) => (f.categories = [])],
+    ["a failing upload", (f: FakeFacebook) => (f.failOn = "upload")],
+    ["a failing Next", (f: FakeFacebook) => (f.failOn = "click form Next")],
+  ])("is not_sent after %s", async (_name, configure) => {
+    const { fb, error } = await failure(configure);
+    expect(error).toBeInstanceOf(PublishError);
+    expect(error.delivery).toBe("not_sent");
+    expect(fb.actions).not.toContain("click form Publish");
+  });
+
+  it("rethrows a sign-in problem found before the click", async () => {
+    const { error } = await failure((f) => (f.signedIn = false));
+    expect(error).toBeInstanceOf(NotAuthenticatedError);
+  });
+
+  it.each([
+    ["the click times out", (f: FakeFacebook) => (f.failOn = "click form Publish")],
+    ["nothing confirms", (f: FakeFacebook) => (f.onPublish = () => {})],
+    ["a checkpoint appears", (f: FakeFacebook) => (f.onPublish = () => (f.headings = ["Security check"]))],
+    [
+      "the window closes",
+      (f: FakeFacebook) =>
+        (f.onPublish = () => {
+          f.onWait = () => {
+            throw new Error("Target closed");
+          };
+        }),
+    ],
+  ])("is unknown when %s, with a single click", async (_name, configure) => {
+    const { fb, error } = await failure(configure);
+    expect(error).toBeInstanceOf(PublishError);
+    expect(error.delivery).toBe("unknown");
+    expect(fb.actions.filter((a) => a === "click form Publish")).toHaveLength(1);
   });
 });
