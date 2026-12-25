@@ -2,13 +2,20 @@ openapi: 3.1.0
 info:
   title: fb-marketplace-mcp HTTP API
   version: 0.1.0
-  description: Health, MCP Streamable HTTP endpoint, and REST status/item/draft endpoints for fb-marketplace-mcp.
+  description: >-
+    Health, MCP Streamable HTTP endpoint, and REST status/item/draft endpoints for fb-marketplace-mcp.
+    There is deliberately no REST endpoint that sends a message.
+    Every path except `GET /healthz` requires the bearer token; unknown paths answer 401 without it and 404 with it.
+    A known path called with another method answers 405 with an `Allow` header.
 servers:
   - url: http://127.0.0.1:3000
+security:
+  - bearerAuth: []
 paths:
   /healthz:
     get:
       summary: Liveness check
+      security: []
       responses:
         "200":
           description: Server is healthy
@@ -19,16 +26,410 @@ paths:
                 example: ok
   /mcp:
     post:
-      summary: Stateless Streamable HTTP MCP endpoint
-      security:
-        - bearerAuth: []
+      summary: Stateless Streamable HTTP MCP endpoint (JSON responses, body up to 1 MiB)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: MCP JSON-RPC message
       responses:
         "200":
           description: MCP JSON-RPC response
+          content:
+            application/json:
+              schema:
+                type: object
+        "202":
+          description: Notification accepted
+        "400":
+          description: Invalid JSON (JSON-RPC error -32700) or invalid MCP request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JsonRpcError"
         "401":
-          description: Missing or invalid bearer token
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "406":
+          description: Accept header must allow application/json and text/event-stream
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "415":
+          description: Content-Type must be application/json
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/status:
+    get:
+      summary: Session, switches, send window, rate limits and counts
+      description: Starts the browser on first use. A browser failure still answers 200, with `session.error`.
+      responses:
+        "200":
+          description: Current status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/items:
+    get:
+      summary: List items
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/ItemStatus"
+      responses:
+        "200":
+          description: Items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Item"
+        "400":
+          $ref: "#/components/responses/InvalidInput"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      summary: Create an item (no id) or partially update one (with id)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveItem"
+      responses:
+        "200":
+          description: Item updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemEnvelope"
+        "201":
+          description: Item created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ItemEnvelope"
+        "400":
+          $ref: "#/components/responses/InvalidInput"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "415":
+          description: Content-Type must be application/json
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/drafts:
+    get:
+      summary: List reply drafts
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/DraftStatus"
+        - name: thread_id
+          in: query
+          schema:
+            type: string
+            pattern: "^\\d{1,32}$"
+      responses:
+        "200":
+          description: Drafts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [drafts]
+                properties:
+                  drafts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Draft"
+        "400":
+          $ref: "#/components/responses/InvalidInput"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/drafts/{id}/cancel:
+    post:
+      summary: Cancel a pending draft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Draft cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [draft]
+                properties:
+                  draft:
+                    $ref: "#/components/schemas/Draft"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: The draft is not pending (`draft_not_pending`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
+  responses:
+    Unauthorized:
+      description: Missing or invalid bearer token
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
+            example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InvalidInput:
+      description: Invalid body or query (`invalid_input`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Not found (`not_found`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    MethodNotAllowed:
+      description: Wrong method (`method_not_allowed`)
+      headers:
+        Allow:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    TooLarge:
+      description: Body larger than 1 MiB (`payload_too_large`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalError:
+      description: Unexpected error (`internal_error`)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - unauthorized
+                - not_found
+                - method_not_allowed
+                - unsupported_media_type
+                - invalid_input
+                - payload_too_large
+                - draft_not_pending
+                - internal_error
+            message:
+              type: string
+    JsonRpcError:
+      type: object
+      properties:
+        jsonrpc:
+          const: "2.0"
+        id:
+          type: [string, integer, "null"]
+        error:
+          type: object
+          properties:
+            code:
+              type: integer
+            message:
+              type: string
+    ItemStatus:
+      type: string
+      enum: [draft, listed, pending, sold, archived]
+    DraftStatus:
+      type: string
+      enum: [pending, sending, sent, cancelled, failed, expired]
+    Item:
+      type: object
+      required:
+        - id
+        - title
+        - description
+        - asking_price
+        - min_price
+        - currency
+        - pickup_area
+        - notes
+        - fb_listing_url
+        - status
+        - created_at
+        - updated_at
+      properties:
+        id: { type: string }
+        title: { type: string }
+        description: { type: [string, "null"] }
+        asking_price: { type: [number, "null"] }
+        min_price: { type: [number, "null"] }
+        currency: { type: string }
+        pickup_area: { type: [string, "null"] }
+        notes: { type: [string, "null"] }
+        fb_listing_url: { type: [string, "null"] }
+        status:
+          $ref: "#/components/schemas/ItemStatus"
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ItemEnvelope:
+      type: object
+      required: [item]
+      properties:
+        item:
+          $ref: "#/components/schemas/Item"
+    SaveItem:
+      type: object
+      additionalProperties: false
+      description: >-
+        Without `id`, `title` is required and `status` may be `draft` (default) or `listed`.
+        With `id`, omitted fields stay, `null` clears a nullable field and `status` is refused.
+      properties:
+        id: { type: string, minLength: 1, maxLength: 64 }
+        title: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: [string, "null"], maxLength: 5000 }
+        asking_price: { type: [number, "null"], minimum: 0 }
+        min_price: { type: [number, "null"], minimum: 0 }
+        currency: { type: string, pattern: "^[A-Za-z]{3}$", default: USD }
+        pickup_area: { type: [string, "null"], maxLength: 200 }
+        notes: { type: [string, "null"], maxLength: 5000 }
+        fb_listing_url:
+          type: [string, "null"]
+          maxLength: 500
+          description: https Facebook Marketplace item URL
+        status:
+          $ref: "#/components/schemas/ItemStatus"
+    Draft:
+      type: object
+      required:
+        - id
+        - thread_id
+        - item_id
+        - proposed_text
+        - offered_price
+        - warnings
+        - status
+        - created_at
+        - expires_at
+        - sent_at
+        - error
+        - claimed_at
+      properties:
+        id: { type: string }
+        thread_id: { type: string }
+        item_id: { type: [string, "null"] }
+        proposed_text: { type: string }
+        offered_price: { type: [number, "null"] }
+        warnings:
+          type: array
+          items: { type: string }
+        status:
+          $ref: "#/components/schemas/DraftStatus"
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        sent_at: { type: [string, "null"], format: date-time }
+        error: { type: [string, "null"] }
+        claimed_at: { type: [string, "null"], format: date-time }
+    SessionStatus:
+      type: object
+      required: [authenticated, checkpoint, url, login_url]
+      properties:
+        authenticated: { type: boolean }
+        checkpoint: { type: boolean }
+        url: { type: [string, "null"] }
+        login_url: { type: [string, "null"] }
+        error: { type: string }
+    Status:
+      type: object
+      required: [version, session, switches, send_window, rate, counts]
+      properties:
+        version: { type: string }
+        session:
+          $ref: "#/components/schemas/SessionStatus"
+        switches:
+          type: object
+          required: [send, publish, status_change]
+          properties:
+            send: { type: boolean }
+            publish: { type: boolean }
+            status_change: { type: boolean }
+        send_window:
+          type: object
+          required: [hours, timezone, open]
+          properties:
+            hours: { type: string, example: "08:00-22:00" }
+            timezone: { type: string, example: UTC }
+            open: { type: boolean }
+        rate:
+          type: object
+          required: [sent_last_hour, max_per_hour, min_gap_seconds]
+          properties:
+            sent_last_hour: { type: integer }
+            max_per_hour: { type: integer }
+            min_gap_seconds: { type: integer }
+        counts:
+          type: object
+          required: [items, pending_drafts]
+          properties:
+            items: { type: integer }
+            pending_drafts: { type: integer }

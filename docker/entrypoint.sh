@@ -1,10 +1,17 @@
 #!/usr/bin/env sh
 set -eu
 
+# A killed or recreated container leaves profile locks behind that block the next Chromium launch.
+# Run only one container per data directory.
+rm -f "${FB_DATA_DIR:-/data}"/chrome-profile/Singleton*
+
 if [ "${ENABLE_NOVNC:-0}" = "1" ]; then
   DISPLAY_NUM="${DISPLAY:-:99}"
   SCREEN_RES="${XVFB_RESOLUTION:-1280x900x24}"
   NOVNC_PORT="${NOVNC_PORT:-6080}"
+
+  # A container restart keeps /tmp, and a stale X lock stops Xvfb.
+  rm -f "/tmp/.X${DISPLAY_NUM#:}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM#:}"
 
   Xvfb "$DISPLAY_NUM" -screen 0 "$SCREEN_RES" -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
   XVFB_PID=$!
