@@ -103,6 +103,11 @@ const NAVIGATION_TIMEOUT_MS = 30_000;
 const POLL_MS = 500;
 const POLLS = ACTION_TIMEOUT_MS / POLL_MS;
 const MAX_TYPING_MS = 30_000;
+// Each chunk is one `pressSequentially` call, so it must finish well inside ACTION_TIMEOUT_MS.
+const TYPING_CHUNKS = /\S{1,50}\s{0,50}|\s{1,50}/gu;
+// The only "You sent …" previews written by Facebook itself; anything else may be the buyer's own words.
+const OWN_ATTACHMENT =
+  /^you sent (an? (photo|video|attachment|voice message|gif|sticker|link)|\d+ (photos|videos|attachments))\.?$/i;
 
 // --- pure helpers ---
 
@@ -191,32 +196,37 @@ export interface InboxRow {
 /** Row text: "Buyer · Listing title", then the preview, optionally followed by "· 2h". */
 export function parseInboxRow(label: string): InboxRow | null {
   let unread = false;
-  let timeLabel: string | null = null;
   const lines: string[] = [];
-  for (let line of label.split("\n").map((l) => l.trim())) {
-    if (/^(unread( message)?|mark as read)[:.]?$/i.test(line)) {
-      unread = true;
-      continue;
-    }
-    const suffix = /^(.*?)\s*·\s*([^·]+)$/.exec(line);
-    if (suffix && parseRelativeTime(suffix[2]!, new Date(0))) {
-      line = suffix[1]!;
-      timeLabel = suffix[2]!;
-    } else if (parseRelativeTime(line, new Date(0))) {
-      timeLabel = line;
-      continue;
-    }
-    if (line && line !== "·") lines.push(line);
+  for (const line of label.split("\n").map((l) => l.trim())) {
+    if (/^(unread( message)?|mark as read)[:.]?$/i.test(line)) unread = true;
+    else if (line && line !== "·") lines.push(line);
   }
+
+  // The time is taken once, from the end of the row: earlier lines such as "now" or "2 days" are replies.
+  let timeLabel: string | null = null;
+  const isTime = (value: string) => parseRelativeTime(value, new Date(0)) !== null;
+  const last = lines.at(-1) ?? "";
+  const suffix = /^(.*?)\s*·\s*([^·]+)$/.exec(last);
+  if (suffix && isTime(suffix[2]!)) {
+    timeLabel = suffix[2]!;
+    if (suffix[1]) lines[lines.length - 1] = suffix[1];
+    else lines.pop();
+  } else if (lines.length > 2 && isTime(last)) {
+    // Without "·", a lone line after the name is the preview, not the time.
+    timeLabel = last;
+    lines.pop();
+  }
+
   const [head, ...rest] = lines;
   if (!head) return null;
   const [buyerName = "", ...title] = head.split(" · ");
   const raw = rest.join(" ");
-  const own = /^you(:| sent\b)\s*/i.exec(raw);
+  const prefix = /^you:\s*/i.exec(raw)?.[0] ?? "";
+  const own = prefix !== "" || OWN_ATTACHMENT.test(raw);
   return {
     buyerName,
     listingTitle: title.join(" · ") || null,
-    preview: own ? raw.slice(own[0].length) : raw,
+    preview: raw.slice(prefix.length),
     lastSender: own ? "seller" : raw ? "buyer" : "unknown",
     unread,
     timeLabel,
@@ -231,9 +241,11 @@ export function parseMessageRow(rowText: string, buyerName: string | null): Thre
     .filter(Boolean);
   const first = lines[0];
   if (first === undefined) return null;
+  const names = buyerName ? [buyerName, buyerName.split(" ")[0]] : [];
+  const replied = /^you replied to (.+)$/i.exec(first)?.[1];
   let sender: MessageSender = "unknown";
-  if (/^you( sent| replied.*)?$/i.test(first)) sender = "seller";
-  else if (buyerName && (first === buyerName || first === buyerName.split(" ")[0])) sender = "buyer";
+  if (/^you( sent)?$/i.test(first) || replied === "yourself" || names.includes(replied)) sender = "seller";
+  else if (names.includes(first)) sender = "buyer";
   if (sender !== "unknown") lines.shift();
   const text = lines.join("\n");
   return text ? { sender, text, sentAt: null } : null;
@@ -410,8 +422,12 @@ export class PlaywrightBrowserAdapter implements BrowserAdapter {
 
   private async messageRows(page: Page): Promise<string[]> {
     const log = this.messageLog(page);
-    await this.poll(page, "the conversation messages", async () => ((await log.isVisible()) ? true : null));
-    return log.getByRole("row").allInnerTexts();
+    // The grid can render before its messages, and no rows would read as an empty conversation.
+    return this.poll(page, "the conversation messages", async () => {
+      if (!(await log.isVisible())) return null;
+      const rows = await log.getByRole("row").allInnerTexts();
+      return rows.length > 0 ? rows : null;
+    });
   }
 
   getThread(
@@ -484,8 +500,8 @@ export class PlaywrightBrowserAdapter implements BrowserAdapter {
     const lines = text.replace(/\t/g, " ").split(/\r\n|\r|\n/);
     for (const [index, line] of lines.entries()) {
       if (index > 0) await composer.press("Shift+Enter");
-      for (const word of line.match(/\S*\s*/g) ?? []) {
-        if (word) await composer.pressSequentially(word, { delay: Math.round(maxDelay * (0.35 + 0.65 * random())) });
+      for (const chunk of line.match(TYPING_CHUNKS) ?? []) {
+        await composer.pressSequentially(chunk, { delay: Math.round(maxDelay * (0.35 + 0.65 * random())) });
       }
     }
   }

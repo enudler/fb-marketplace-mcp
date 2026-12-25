@@ -116,6 +116,10 @@ export class FakeFacebook {
   redirect: ((url: string) => string) | undefined;
   failOn: string | undefined;
   swallowEnter = false;
+  /** Enter empties the composer, but no new row shows up. */
+  dropMessage = false;
+  /** Runs on each poll wait, to render something late. */
+  onWait: (() => void) | undefined;
   private closeListener: (() => void) | undefined;
 
   act(action: string): void {
@@ -137,7 +141,7 @@ export class FakeFacebook {
         this.act(`goto ${url}`);
         this.url = this.redirect?.(url) ?? url;
       },
-      waitForTimeout: async () => {},
+      waitForTimeout: async () => this.onWait?.(),
       screenshot: async () => Buffer.from("png"),
       locator: () => this.locator("password"),
       getByRole: (role: string, opts?: { name?: RegExp }) => this.byRole(role, opts?.name),
@@ -205,7 +209,7 @@ export class FakeFacebook {
         this.act(`press ${key}`);
         if (key === "Shift+Enter") this.composer += "\n";
         if (key === "Enter" && !this.swallowEnter) {
-          this.rows.push(`You sent\n${this.composer}`);
+          if (!this.dropMessage) this.rows.push(`You sent\n${this.composer}`);
           this.composer = "";
         }
       },

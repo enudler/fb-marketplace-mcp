@@ -117,6 +117,43 @@ describe("parsers", () => {
   });
 });
 
+describe("sender and time spoofing", () => {
+  it.each(["You sent me the wrong address?", "You sent a photo of another chair", "You sent"])(
+    "keeps the buyer preview %j",
+    (text) => {
+      expect(parseInboxRow(`Buyer A · Chair\n${text}\n· 2h`)).toMatchObject({ preview: text, lastSender: "buyer" });
+    },
+  );
+
+  it.each([
+    ["You: on my way", "on my way"],
+    ["You sent a photo.", "You sent a photo."],
+    ["You sent 3 photos", "You sent 3 photos"],
+  ])("treats %j as the seller's", (text, preview) => {
+    expect(parseInboxRow(`Buyer A · Chair\n${text}\n· 2h`)).toMatchObject({ preview, lastSender: "seller" });
+  });
+
+  it("applies the same rule to message row headers", () => {
+    for (const text of ["You sent me the wrong address?", "You replied too late"]) {
+      expect(parseMessageRow(`${text}\nhello`, "Buyer A")).toMatchObject({
+        sender: "unknown",
+        text: `${text}\nhello`,
+      });
+    }
+    for (const header of ["You replied to Buyer", "You replied to Buyer A", "You replied to yourself"]) {
+      expect(parseMessageRow(`${header}\nhello`, "Buyer A")).toMatchObject({ sender: "seller", text: "hello" });
+    }
+  });
+
+  it.each(["now", "2 days", "yesterday"])("keeps the reply %j and takes the time only once", (reply) => {
+    const expected = { preview: reply, lastSender: "buyer" };
+    for (const tail of [`${reply}\n· 2h`, `${reply}\n·\n2h`, `${reply} · 2h`, `${reply}\n2h`]) {
+      expect(parseInboxRow(`Buyer A · Chair\n${tail}`)).toMatchObject({ ...expected, timeLabel: "2h" });
+    }
+    expect(parseInboxRow(`Buyer A · Chair\n${reply}`)).toMatchObject({ ...expected, timeLabel: null });
+  });
+});
+
 describe("session", () => {
   it("navigates from a blank page and takes a screenshot only on request", async () => {
     const { fb, adapter } = setup();
@@ -182,7 +219,45 @@ describe("reading", () => {
   });
 });
 
+describe("late message rows", () => {
+  it("waits for a row inside the grid", async () => {
+    const { adapter } = setup((fb) => {
+      fb.rows = [];
+      fb.onWait = () => (fb.rows = ["Buyer A\nlate"]);
+    });
+    expect((await adapter.getThread("11")).messages).toMatchObject([{ text: "late" }]);
+  });
+
+  it("throws LayoutError for a grid without rows, and does not send", async () => {
+    const { fb, adapter } = setup((f) => (f.rows = []));
+    await expect(adapter.getThread("11")).rejects.toThrow(LayoutError);
+    await expect(adapter.sendMessage("11", "hi")).rejects.toMatchObject({ delivery: "not_sent" });
+    expect(fb.actions).not.toContain("press Enter");
+  });
+
+  it("does not take an older identical message that loads late as confirmation", async () => {
+    const { adapter } = setup((fb) => {
+      fb.rows = [];
+      fb.dropMessage = true;
+      fb.onWait = () => (fb.rows = ["You sent\nhi"]);
+    });
+    await expect(adapter.sendMessage("11", "hi")).rejects.toMatchObject({ delivery: "unknown" });
+  });
+});
+
 describe("sending", () => {
+  it("types a long run without spaces in short chunks, keeping characters whole", async () => {
+    const { fb, adapter } = setup();
+    const text = `${"a".repeat(49)}😀${"b".repeat(600)}${" ".repeat(300)}end`;
+    await adapter.sendMessage("11", text);
+    const chunks = fb.actions.filter((a) => a.startsWith("type ")).map((a) => a.slice("type ".length));
+    expect(chunks.join("")).toBe(text);
+    for (const chunk of chunks) {
+      expect([...chunk].length).toBeLessThanOrEqual(100);
+      expect(chunk).not.toMatch(/\p{Surrogate}/u);
+    }
+  });
+
   it("types lines with Shift+Enter and presses Enter once", async () => {
     const { fb, adapter } = setup();
     await adapter.sendMessage("11", "first line\nsecond");
