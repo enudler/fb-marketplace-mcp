@@ -3,7 +3,7 @@ import { createServer as createHttpServer } from "node:http";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { PlaywrightBrowserAdapter } from "./browser.js";
 import { loadConfig, type Config } from "./config.js";
-import { createHttpHandler } from "./http.js";
+import { createHttpHandler, stdioMaxBufferSize } from "./http.js";
 import { createServer, type Deps } from "./server.js";
 import { createShutdown } from "./shutdown.js";
 import { Store } from "./store.js";
@@ -41,7 +41,9 @@ async function main(): Promise<void> {
     };
   } else {
     const server = createServer(deps);
-    await server.connect(new StdioServerTransport());
+    await server.connect(
+      new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: stdioMaxBufferSize(config) }),
+    );
     closeTransport = () => server.close();
   }
 

@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createHttpHandler, MAX_BODY_BYTES, ROUTES } from "../src/http.js";
+import { loadConfig } from "../src/config.js";
+import { createHttpHandler, MAX_BODY_BYTES, maxMcpBytes, ROUTES, stdioMaxBufferSize } from "../src/http.js";
 import { createShutdown } from "../src/shutdown.js";
 import { harness, TOKEN, type Harness } from "./helpers/fakes.js";
 
@@ -11,7 +12,7 @@ let server: Server;
 let base: string;
 
 beforeAll(async () => {
-  h = harness({ MCP_TRANSPORT: "http" });
+  h = harness({ MCP_TRANSPORT: "http", FB_MAX_PHOTO_BYTES: "1024" });
   server = createServer(createHttpHandler(h));
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -123,6 +124,38 @@ describe("REST", () => {
     expect((await post("/api/v1/status")).status).toBe(405);
   });
 
+  it("lists and cancels listing drafts, and has no publish route", async () => {
+    const { item } = h.store.saveItem({ title: "Chair" }, h.time.now);
+    h.store.addPhoto(item.id, Buffer.from([0xff, 0xd8, 0xff]), { mimeType: "image/jpeg", ext: "jpg" }, h.time.now);
+    const draft = h.store.createListingDraft(
+      {
+        item_id: item.id,
+        title: "Chair",
+        price: 5,
+        currency: "USD",
+        category: "Furniture",
+        condition: "new",
+        description: null,
+        location: null,
+        ttlHours: 1,
+      },
+      h.time.now,
+    );
+    const status = (await (await get("/api/v1/status")).json()) as any;
+    expect(status.counts.pending_listing_drafts).toBe(1);
+    expect(status.rate).toMatchObject({ publishes_last_24h: 0, max_publishes_per_day: 5 });
+    const listed = (await (await get(`/api/v1/listings?status=pending&item_id=${item.id}`)).json()) as any;
+    expect(listed.listing_drafts).toMatchObject([{ id: draft.id, photo_count: 1 }]);
+    expect(listed.listing_drafts[0].photo_ids_json).toBeUndefined();
+    expect((await get("/api/v1/listings?status=bogus")).status).toBe(400);
+    expect((await fetch(`${base}/api/v1/listings`)).status).toBe(401);
+    expect((await post("/api/v1/listings")).status).toBe(405);
+    expect((await post(`/api/v1/listings/${draft.id}/publish`)).status).toBe(404);
+    expect((await post(`/api/v1/listings/${draft.id}/cancel`)).status).toBe(200);
+    expect((await post(`/api/v1/listings/${draft.id}/cancel`)).status).toBe(409);
+    expect((await post("/api/v1/listings/nope/cancel")).status).toBe(404);
+  });
+
   it("reports status, also when the browser fails", async () => {
     const ok = (await (await get("/api/v1/status")).json()) as any;
     expect(ok).toMatchObject({
@@ -144,6 +177,48 @@ describe("REST", () => {
       const section = spec.split(`\n  ${path}:\n`)[1]?.split(/\n {0,2}(?=\S)/)[0];
       expect(section, path).toBeDefined();
       for (const method of methods) expect(`\n${section}`, path).toContain(`\n    ${method.toLowerCase()}:`);
+    }
+  });
+});
+
+describe("message limits", () => {
+  it("grow with the photo cap", () => {
+    expect(maxMcpBytes({ maxPhotoBytes: 1024 })).toBe(MAX_BODY_BYTES);
+    expect(maxMcpBytes({ maxPhotoBytes: 10_485_760 })).toBe(13_981_016 + 65_536);
+    expect(stdioMaxBufferSize({ maxPhotoBytes: 1024 })).toBe(10 * 1024 * 1024);
+    expect(stdioMaxBufferSize({ maxPhotoBytes: 10_485_760 })).toBe(maxMcpBytes(loadConfig({})));
+  });
+
+  it("accept a photo over 1 MiB on /mcp with the default cap", async () => {
+    const big = harness({ MCP_TRANSPORT: "http" });
+    const other = createServer(createHttpHandler(big));
+    await new Promise<void>((r) => other.listen(0, "127.0.0.1", r));
+    const url = `http://127.0.0.1:${(other.address() as AddressInfo).port}/mcp`;
+    const send = (body: string) =>
+      fetch(url, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body,
+      });
+    try {
+      const { item } = big.store.saveItem({ title: "Chair" }, big.time.now);
+      const photo = Buffer.alloc(2 * 1024 * 1024);
+      photo.set([0xff, 0xd8, 0xff]);
+      const res = await send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "add_item_photo", arguments: { item_id: item.id, data_base64: photo.toString("base64") } },
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(big.store.listPhotos(item.id)).toMatchObject([{ size_bytes: photo.length }]);
+      expect((await send("x".repeat(maxMcpBytes(big.config) + 1))).status).toBe(413);
+    } finally {
+      other.closeAllConnections();
+      await new Promise((r) => other.close(r));
+      big.cleanup();
     }
   });
 });
