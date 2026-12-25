@@ -1,0 +1,34 @@
+openapi: 3.1.0
+info:
+  title: fb-marketplace-mcp HTTP API
+  version: 0.1.0
+  description: Health, MCP Streamable HTTP endpoint, and REST status/item/draft endpoints for fb-marketplace-mcp.
+servers:
+  - url: http://127.0.0.1:3000
+paths:
+  /healthz:
+    get:
+      summary: Liveness check
+      responses:
+        "200":
+          description: Server is healthy
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: ok
+  /mcp:
+    post:
+      summary: Stateless Streamable HTTP MCP endpoint
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: MCP JSON-RPC response
+        "401":
+          description: Missing or invalid bearer token
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer

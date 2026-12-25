@@ -1,0 +1,25 @@
+# Example Docker Compose stack.
+# IMPORTANT: Port 6080 (noVNC) has no built-in password and MUST sit behind an authenticating reverse proxy
+# (such as Cloudflare Access or Traefik ForwardAuth), never exposed directly to the internet.
+services:
+  fb-marketplace-mcp:
+    image: ghcr.io/enudler/fb-marketplace-mcp:latest
+    container_name: fb-marketplace-mcp
+    restart: unless-stopped
+    shm_size: 1g
+    mem_limit: 1536m
+    security_opt:
+      - no-new-privileges:true
+    env_file: .env
+    environment:
+      MCP_TRANSPORT: http
+      HOST: 0.0.0.0
+      PORT: 3000
+      ENABLE_NOVNC: "1"
+      NOVNC_PORT: 6080
+      FB_DATA_DIR: /data
+    volumes:
+      - fb-marketplace-data:/data
+
+volumes:
+  fb-marketplace-data:
