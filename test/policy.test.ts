@@ -1,3 +1,4 @@
+import { checkPublishLimit, validatePhotoBuffer } from "../src/policy.js";
 import { describe, expect, it } from "vitest";
 import {
   checkFloorPrice,
@@ -91,5 +92,41 @@ describe("scam signals", () => {
 
   it("returns unique flags", () => {
     expect(detectScamSignals("telegram https://a.example.com and whatsapp")).toEqual(["off_platform_link"]);
+  });
+});
+
+describe("checkPublishLimit", () => {
+  const DAY = 86_400_000;
+  const now = 10 * DAY;
+
+  it("counts a rolling day", () => {
+    expect(checkPublishLimit([], now, 1)).toEqual({ allowed: true });
+    expect(checkPublishLimit([], now, 0)).toEqual({ allowed: false, retryAfterMs: DAY });
+    expect(checkPublishLimit([now - DAY], now, 1)).toEqual({ allowed: true });
+    expect(checkPublishLimit([now - DAY + 1], now, 1)).toEqual({ allowed: false, retryAfterMs: 1 });
+    expect(checkPublishLimit([now - 10, now - 30, now - 20], now, 2)).toEqual({
+      allowed: false,
+      retryAfterMs: DAY - 20,
+    });
+  });
+});
+
+describe("validatePhotoBuffer", () => {
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0x00]);
+  const webp = Buffer.from("RIFF\0\0\0\0WEBP");
+
+  it("accepts JPEG, PNG and WebP, up to the exact cap", () => {
+    expect(validatePhotoBuffer(jpeg, 4)).toEqual({ ok: true, mimeType: "image/jpeg", ext: "jpg" });
+    expect(validatePhotoBuffer(Buffer.from([0x89, 0x50, 0x4e, 0x47]), 100)).toMatchObject({ ext: "png" });
+    expect(validatePhotoBuffer(webp, 100)).toMatchObject({ ext: "webp" });
+    expect(validatePhotoBuffer(jpeg, 3)).toEqual({ ok: false, reason: "too_large" });
+  });
+
+  it("rejects everything else without throwing", () => {
+    expect(validatePhotoBuffer(Buffer.alloc(0), 100)).toEqual({ ok: false, reason: "empty" });
+    const others = [Buffer.from("GIF89a"), Buffer.from("hello"), Buffer.from("RIFF\0\0\0\0WAVE"), Buffer.from("RIFF")];
+    for (const bad of [...others, jpeg.subarray(0, 2), webp.subarray(0, 11)]) {
+      expect(validatePhotoBuffer(bad, 100)).toEqual({ ok: false, reason: "unsupported_type" });
+    }
   });
 });

@@ -15,6 +15,8 @@ export interface Config {
   maxSendsPerHour: number;
   minSendGapSeconds: number;
   draftTtlHours: number;
+  maxPublishesPerDay: number;
+  maxPhotoBytes: number;
 }
 
 export class ConfigError extends Error {
@@ -93,5 +95,7 @@ export function loadConfig(env: Env): Config {
     maxSendsPerHour: integer("FB_MAX_SENDS_PER_HOUR", 10, 0),
     minSendGapSeconds: integer("FB_MIN_SEND_GAP_SECONDS", 20, 0),
     draftTtlHours,
+    maxPublishesPerDay: integer("FB_MAX_PUBLISHES_PER_DAY", 5, 0),
+    maxPhotoBytes: integer("FB_MAX_PHOTO_BYTES", 10_485_760, 1024),
   };
 }
