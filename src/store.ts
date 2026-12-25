@@ -1,18 +1,33 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseListingUrl } from "./browser.js";
-import { checkRateLimit } from "./policy.js";
+import { checkPublishLimit, checkRateLimit } from "./policy.js";
 
 export const ITEM_STATUSES = ["draft", "listed", "pending", "sold", "archived"] as const;
 export const DRAFT_STATUSES = ["pending", "sending", "sent", "cancelled", "failed", "expired"] as const;
 export type ItemStatus = (typeof ITEM_STATUSES)[number];
 export type DraftStatus = (typeof DRAFT_STATUSES)[number];
+export const LISTING_DRAFT_STATUSES = [
+  "pending",
+  "previewed",
+  "publishing",
+  "published",
+  "cancelled",
+  "failed",
+  "expired",
+] as const;
+export type ListingDraftStatus = (typeof LISTING_DRAFT_STATUSES)[number];
 export type Sender = "buyer" | "seller" | "unknown";
 
 /** A `sending` draft older than this was interrupted (crash or restart). */
 export const STALE_SENDING_MS = 5 * 60_000;
+
+/** The same for a `publishing` listing draft. */
+export const STALE_PUBLISHING_MS = 10 * 60_000;
+
+export const MAX_PHOTOS_PER_ITEM = 10;
 
 export type ErrorCode =
   | "switch_disabled"
@@ -23,7 +38,11 @@ export type ErrorCode =
   | "text_mismatch"
   | "outside_send_window"
   | "rate_limited"
-  | "send_in_progress";
+  | "send_in_progress"
+  | "photo_limit"
+  | "invalid_photo"
+  | "title_mismatch"
+  | "publish_in_progress";
 
 export class AppError extends Error {
   override name = "AppError";
@@ -104,6 +123,49 @@ export interface Draft {
   claimed_at: string | null;
 }
 
+export interface Photo {
+  id: string;
+  item_id: string;
+  /** Relative to the data directory. */
+  file_path: string;
+  mime_type: string;
+  size_bytes: number;
+  position: number;
+  created_at: string;
+}
+
+export interface ListingDraft {
+  id: string;
+  item_id: string;
+  title: string;
+  price: number;
+  currency: string;
+  category: string;
+  condition: string;
+  description: string | null;
+  location: string | null;
+  status: ListingDraftStatus;
+  fb_listing_url: string | null;
+  error: string | null;
+  created_at: string;
+  expires_at: string;
+  published_at: string | null;
+  claimed_at: string | null;
+  photo_count: number;
+}
+
+export interface ListingDraftInput {
+  item_id: string;
+  title: string;
+  price: number;
+  currency: string;
+  category: string;
+  condition: string;
+  description: string | null;
+  location: string | null;
+  ttlHours: number;
+}
+
 const list = (values: readonly string[]) => values.map((v) => `'${v}'`).join(",");
 
 const SCHEMA = `
@@ -154,6 +216,40 @@ CREATE TABLE IF NOT EXISTS send_log (
   thread_id TEXT NOT NULL,
   sent_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS item_photos (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL REFERENCES items(id),
+  file_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  position INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS listing_drafts (
+  id TEXT PRIMARY KEY,
+  item_id TEXT NOT NULL REFERENCES items(id),
+  title TEXT NOT NULL,
+  price REAL NOT NULL,
+  currency TEXT NOT NULL,
+  category TEXT NOT NULL,
+  condition TEXT NOT NULL,
+  description TEXT,
+  location TEXT,
+  status TEXT NOT NULL CHECK (status IN (${list(LISTING_DRAFT_STATUSES)})),
+  fb_listing_url TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  published_at TEXT,
+  claimed_at TEXT,
+  photo_ids_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS publish_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  listing_draft_id TEXT NOT NULL REFERENCES listing_drafts(id),
+  item_id TEXT NOT NULL,
+  published_at TEXT NOT NULL
+);
 `;
 
 const ELLIPSIS = /(…|\.\.\.)\s*$/;
@@ -190,15 +286,44 @@ export function assertSendable(draft: Draft | null, now: Date, expectedText?: st
   }
 }
 
+function toListingDraft(row: Row): ListingDraft {
+  const { photo_ids_json, ...rest } = row;
+  const photo_count = (JSON.parse(String(photo_ids_json)) as string[]).length;
+  return { ...(rest as unknown as ListingDraft), photo_count };
+}
+
+/** Throws unless the listing draft can be previewed or published now. */
+export function assertPublishable(
+  draft: ListingDraft | null,
+  now: Date,
+  expectedTitle?: string,
+): asserts draft is ListingDraft {
+  if (!draft) throw new AppError("not_found", "listing draft not found");
+  const open = draft.status === "pending" || draft.status === "previewed";
+  if (draft.status === "expired" || (open && draft.expires_at <= now.toISOString())) {
+    throw new AppError("draft_expired", "listing draft has expired; prepare a new one");
+  }
+  if (!open) {
+    throw new AppError("draft_not_pending", `listing draft is ${draft.status}, not pending`, { status: draft.status });
+  }
+  if (expectedTitle !== undefined && expectedTitle !== draft.title) {
+    throw new AppError("title_mismatch", "expected_title does not match the listing draft title");
+  }
+}
+
+const lstatOrNull = (path: string) => lstatSync(path, { throwIfNoEntry: false }) ?? null;
+
 export class Store {
   private readonly db: DatabaseSync;
+  private readonly dataDir: string;
 
   constructor(dataDir: string) {
+    this.dataDir = resolve(dataDir);
     mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(join(dataDir, "marketplace.db"));
     this.db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;");
     this.db.exec(SCHEMA);
-    this.db.exec("PRAGMA user_version=1");
+    this.db.exec("PRAGMA user_version=2");
   }
 
   close(): void {
@@ -537,6 +662,281 @@ export class Store {
         .prepare("UPDATE drafts SET status = 'failed', error = ? WHERE id = ? AND status = 'sending'")
         .run(error, draftId);
       if (delivery === "not_sent") this.db.prepare("DELETE FROM send_log WHERE draft_id = ?").run(draftId);
+    });
+  }
+
+  // --- photos ---
+
+  /**
+   * The only way from a stored path to an absolute one. The result is always a direct child of
+   * `photos/<itemId>/`, also after following symlinks.
+   */
+  resolvePhotoPath(itemId: string, filePath: string): string {
+    const refuse = () => new AppError("invalid_input", "invalid photo path");
+    if (!/^[A-Za-z0-9-]{1,64}$/.test(itemId) || isAbsolute(filePath) || filePath.split(/[\\/]/).includes("..")) {
+      throw refuse();
+    }
+    const photos = join(this.dataDir, "photos");
+    const itemDir = join(photos, itemId);
+    const path = resolve(this.dataDir, filePath);
+    const child = relative(itemDir, path);
+    if (child === "" || child === ".." || child.includes(sep)) throw refuse();
+    if (lstatOrNull(itemDir)) {
+      const realDir = join(realpathSync(photos), itemId);
+      if (realpathSync(itemDir) !== realDir) throw refuse();
+      if (lstatOrNull(path)) {
+        let real: string;
+        try {
+          real = realpathSync(path);
+        } catch {
+          throw refuse();
+        }
+        if (real !== join(realDir, basename(path))) throw refuse();
+      }
+    }
+    return path;
+  }
+
+  /** Write the file, then record it. Nothing is left behind on failure. */
+  addPhoto(itemId: string, buf: Buffer, type: { mimeType: string; ext: string }, now: Date): Photo {
+    if (!this.getItem(itemId)) throw new AppError("not_found", "item not found");
+    const id = randomUUID();
+    const filePath = `photos/${itemId}/${randomUUID()}.${type.ext}`;
+    this.resolvePhotoPath(itemId, filePath);
+    mkdirSync(join(this.dataDir, "photos", itemId), { recursive: true, mode: 0o700 });
+    const path = this.resolvePhotoPath(itemId, filePath);
+    try {
+      writeFileSync(path, buf, { flag: "wx", mode: 0o600 });
+      return this.transaction(() => {
+        const photos = this.listPhotos(itemId);
+        if (photos.length >= MAX_PHOTOS_PER_ITEM) {
+          throw new AppError("photo_limit", `an item can have at most ${MAX_PHOTOS_PER_ITEM} photos`);
+        }
+        const photo: Photo = {
+          id,
+          item_id: itemId,
+          file_path: filePath,
+          mime_type: type.mimeType,
+          size_bytes: buf.length,
+          position: Math.max(0, ...photos.map((p) => p.position)) + 1,
+          created_at: now.toISOString(),
+        };
+        this.db
+          .prepare(
+            `INSERT INTO item_photos (id, item_id, file_path, mime_type, size_bytes, position, created_at)
+             VALUES (?,?,?,?,?,?,?)`,
+          )
+          .run(id, itemId, filePath, photo.mime_type, photo.size_bytes, photo.position, photo.created_at);
+        return photo;
+      });
+    } catch (error) {
+      rmSync(path, { force: true });
+      throw error;
+    }
+  }
+
+  listPhotos(itemId: string): Photo[] {
+    return this.db
+      .prepare("SELECT * FROM item_photos WHERE item_id = ? ORDER BY position, id")
+      .all(itemId) as unknown as Photo[];
+  }
+
+  deletePhoto(id: string): void {
+    const photo = this.db.prepare("SELECT * FROM item_photos WHERE id = ?").get(id) as unknown as Photo | undefined;
+    if (!photo) throw new AppError("not_found", "photo not found");
+    const path = this.resolvePhotoPath(photo.item_id, photo.file_path);
+    this.db.prepare("DELETE FROM item_photos WHERE id = ?").run(id);
+    rmSync(path, { force: true });
+  }
+
+  /** `ids` must be exactly the item's photos, in the new order. */
+  setPhotoOrder(itemId: string, ids: string[]): Photo[] {
+    return this.transaction(() => {
+      const current = this.listPhotos(itemId).map((p) => p.id);
+      if (ids.length !== current.length || new Set(ids).size !== ids.length || !current.every((i) => ids.includes(i))) {
+        throw new AppError("invalid_input", "ids must be exactly the item's photos");
+      }
+      const update = this.db.prepare("UPDATE item_photos SET position = ? WHERE id = ?");
+      ids.forEach((id, index) => update.run(index + 1, id));
+      return this.listPhotos(itemId);
+    });
+  }
+
+  /** The files of the photos the draft was prepared with, in order. */
+  photoPathsForDraft(draft: ListingDraft): string[] {
+    const missing = () => new AppError("invalid_input", "photo missing; prepare a new listing");
+    const row = this.db.prepare("SELECT photo_ids_json FROM listing_drafts WHERE id = ?").get(draft.id);
+    if (!row) throw new AppError("not_found", "listing draft not found");
+    const photos = new Map(this.listPhotos(draft.item_id).map((p) => [p.id, p]));
+    return (JSON.parse(String(row.photo_ids_json)) as string[]).map((id) => {
+      const photo = photos.get(id);
+      if (!photo) throw missing();
+      const path = this.resolvePhotoPath(draft.item_id, photo.file_path);
+      if (!lstatOrNull(path)?.isFile()) throw missing();
+      return path;
+    });
+  }
+
+  // --- listing drafts ---
+
+  /** Snapshots the item's photos, so photos added later are never published. */
+  createListingDraft(input: ListingDraftInput, now: Date): ListingDraft {
+    const id = randomUUID();
+    return this.transaction(() => {
+      const photoIds = this.listPhotos(input.item_id).map((p) => p.id);
+      if (photoIds.length === 0) {
+        throw new AppError("invalid_input", "the item has no photos; add one with add_item_photo");
+      }
+      this.db
+        .prepare(
+          `INSERT INTO listing_drafts (id, item_id, title, price, currency, category, condition, description, location,
+             status, created_at, expires_at, photo_ids_json) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?,?)`,
+        )
+        .run(
+          id,
+          input.item_id,
+          input.title,
+          input.price,
+          input.currency,
+          input.category,
+          input.condition,
+          input.description,
+          input.location,
+          now.toISOString(),
+          new Date(now.getTime() + input.ttlHours * 3_600_000).toISOString(),
+          JSON.stringify(photoIds),
+        );
+      return this.getListingDraft(id)!;
+    });
+  }
+
+  getListingDraft(id: string): ListingDraft | null {
+    const row = this.db.prepare("SELECT * FROM listing_drafts WHERE id = ?").get(id);
+    return row ? toListingDraft(row) : null;
+  }
+
+  listListingDrafts(
+    filter: { status?: ListingDraftStatus | undefined; item_id?: string | undefined } = {},
+  ): ListingDraft[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM listing_drafts WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR item_id = ?2)
+         ORDER BY created_at, id`,
+      )
+      .all(filter.status ?? null, filter.item_id ?? null)
+      .map(toListingDraft);
+  }
+
+  expireStaleListingDrafts(now: Date): void {
+    this.db
+      .prepare(
+        "UPDATE listing_drafts SET status = 'expired' WHERE status IN ('pending','previewed') AND expires_at <= ?",
+      )
+      .run(now.toISOString());
+    this.db
+      .prepare(
+        `UPDATE listing_drafts SET status = 'failed', error = 'interrupted; publication unknown, check your listings'
+         WHERE status = 'publishing' AND claimed_at < ?`,
+      )
+      .run(new Date(now.getTime() - STALE_PUBLISHING_MS).toISOString());
+  }
+
+  cancelListingDraft(id: string): ListingDraft {
+    const { changes } = this.db
+      .prepare("UPDATE listing_drafts SET status = 'cancelled' WHERE id = ? AND status IN ('pending','previewed')")
+      .run(id);
+    const draft = this.getListingDraft(id);
+    if (!draft) throw new AppError("not_found", "listing draft not found");
+    if (Number(changes) === 0) {
+      throw new AppError("draft_not_pending", `listing draft is ${draft.status}, not pending`, { status: draft.status });
+    }
+    return draft;
+  }
+
+  markPreviewed(id: string, now: Date): ListingDraft {
+    const { changes } = this.db
+      .prepare(
+        `UPDATE listing_drafts SET status = 'previewed'
+         WHERE id = ? AND status IN ('pending','previewed') AND expires_at > ?`,
+      )
+      .run(id, now.toISOString());
+    const draft = this.getListingDraft(id);
+    if (Number(changes) === 0) {
+      assertPublishable(draft, now);
+    }
+    return draft!;
+  }
+
+  publishTimestampsSince(since: Date): number[] {
+    return this.db
+      .prepare("SELECT published_at FROM publish_log WHERE published_at > ?")
+      .all(since.toISOString())
+      .map((row) => Date.parse(String(row.published_at)));
+  }
+
+  /**
+   * Atomically move a draft to `publishing` and reserve a slot in `publish_log`.
+   * A refusal throws and changes nothing.
+   */
+  claimForPublish(
+    draftId: string,
+    options: { now: Date; expectedTitle?: string | undefined; maxPerDay: number },
+  ): ListingDraft {
+    const { now, expectedTitle, maxPerDay } = options;
+    return this.transaction(() => {
+      const draft = this.getListingDraft(draftId);
+      assertPublishable(draft, now, expectedTitle);
+      if (this.db.prepare("SELECT 1 FROM listing_drafts WHERE status = 'publishing'").get()) {
+        throw new AppError("publish_in_progress", "another listing is being published; try again shortly");
+      }
+      const since = new Date(now.getTime() - 86_400_000);
+      const limit = checkPublishLimit(this.publishTimestampsSince(since), now.getTime(), maxPerDay);
+      if (!limit.allowed) {
+        throw new AppError("rate_limited", "publish refused: daily_cap", {
+          reason: "daily_cap",
+          retry_after_ms: limit.retryAfterMs,
+        });
+      }
+      const timestamp = now.toISOString();
+      this.db
+        .prepare("UPDATE listing_drafts SET status = 'publishing', claimed_at = ? WHERE id = ?")
+        .run(timestamp, draftId);
+      this.db
+        .prepare("INSERT INTO publish_log (listing_draft_id, item_id, published_at) VALUES (?,?,?)")
+        .run(draftId, draft.item_id, timestamp);
+      return this.getListingDraft(draftId)!;
+    });
+  }
+
+  /** A null URL means published, URL unknown: the item's old URL is cleared too. */
+  completePublish(draftId: string, url: string | null, now: Date): ListingDraft {
+    const timestamp = now.toISOString();
+    return this.transaction(() => {
+      // `failed` too: stale recovery may have given up on a publish that did finish.
+      const { changes } = this.db
+        .prepare(
+          `UPDATE listing_drafts SET status = 'published', published_at = ?, fb_listing_url = ?, error = NULL
+           WHERE id = ? AND status IN ('publishing','failed')`,
+        )
+        .run(timestamp, url, draftId);
+      const draft = this.getListingDraft(draftId)!;
+      if (Number(changes) > 0) {
+        this.db.prepare("UPDATE publish_log SET published_at = ? WHERE listing_draft_id = ?").run(timestamp, draftId);
+        this.db
+          .prepare("UPDATE items SET status = 'listed', fb_listing_url = ?, updated_at = ? WHERE id = ?")
+          .run(url, timestamp, draft.item_id);
+      }
+      return draft;
+    });
+  }
+
+  /** The reserved slot is released only when the listing certainly was not published. */
+  failPublish(draftId: string, error: string, delivery: "not_sent" | "unknown"): void {
+    this.transaction(() => {
+      this.db
+        .prepare("UPDATE listing_drafts SET status = 'failed', error = ? WHERE id = ? AND status = 'publishing'")
+        .run(error, draftId);
+      if (delivery === "not_sent") this.db.prepare("DELETE FROM publish_log WHERE listing_draft_id = ?").run(draftId);
     });
   }
 }
