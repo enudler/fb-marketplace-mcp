@@ -32,6 +32,7 @@ COPY . .
 RUN npm run build \
  && chmod +x /app/docker/entrypoint.sh \
  && mkdir -p /data/chrome-profile /data/photos /tmp/.X11-unix \
+ && chmod 1777 /tmp/.X11-unix \
  && chown -R node:node /data /app
 
 USER node
