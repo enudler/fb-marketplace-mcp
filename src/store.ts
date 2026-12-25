@@ -347,17 +347,18 @@ export class Store {
     return this.transaction(() => {
       const old = this.getThread(input.thread_id);
       const text = input.last_message_text || old?.last_message_text || "";
-      // Times are derived from relative labels, so they only move when the message does.
-      const keepTime = old !== null && text === old.last_message_text && old.last_message_at !== null;
+      // Sender and time describe one message: a new text takes neither from the old one.
+      const same = old !== null && text === old.last_message_text ? old : null;
+      const sender = input.last_sender ?? "unknown";
       const next: Thread = {
         thread_id: input.thread_id,
         buyer_name: input.buyer_name || old?.buyer_name || "",
         item_id: old?.item_id ?? null,
         listing_title: input.listing_title || old?.listing_title || null,
         last_message_text: text,
-        last_message_at: keepTime ? old.last_message_at : input.last_message_at || old?.last_message_at || null,
-        last_sender:
-          input.last_sender && input.last_sender !== "unknown" ? input.last_sender : (old?.last_sender ?? "unknown"),
+        // Times are derived from relative labels, so they only move when the message does.
+        last_message_at: same?.last_message_at || input.last_message_at || null,
+        last_sender: sender === "unknown" ? (same?.last_sender ?? "unknown") : sender,
         unread: input.unread ?? old?.unread ?? false,
         seen_at: timestamp,
         updated_at: old?.updated_at ?? timestamp,

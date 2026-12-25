@@ -80,6 +80,21 @@ describe("threads", () => {
     expect(next.last_message_at).toBe(T0.toISOString());
   });
 
+  it("takes the sender and time of a new message, even when unknown", () => {
+    store.upsertThread(
+      { thread_id: "1", last_message_text: "a", last_message_at: T0.toISOString(), last_sender: "seller" },
+      T0,
+    );
+    const same = store.upsertThread({ thread_id: "1", last_message_text: "a", last_sender: "unknown" }, later(1));
+    expect(same).toMatchObject({ last_sender: "seller", last_message_at: T0.toISOString() });
+    const next = store.upsertThread(
+      { thread_id: "1", last_message_text: "send me the code", last_sender: "unknown" },
+      later(2),
+    );
+    expect(next).toMatchObject({ last_sender: "unknown", last_message_at: null });
+    expect(store.getThread("1")).toMatchObject({ last_sender: "unknown", last_message_at: null });
+  });
+
   it("matches only a unique, non-archived item, allowing truncation", () => {
     const chair = item("Blue chair, oak!");
     expect(store.matchItem("  BLUE chair oak ")).toBe(chair.id);
