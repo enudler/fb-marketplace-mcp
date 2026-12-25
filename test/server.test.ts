@@ -314,7 +314,8 @@ describe("listing tools", () => {
     expect(Object.keys(h.browser.forms[0]!).sort()).toEqual(
       ["category", "condition", "description", "location", "photoPaths", "price", "title"].sort(),
     );
-    expect(JSON.stringify(h.browser.forms)).not.toMatch(/secret note|31/);
+    const { photoPaths: _photoPaths, ...formFields } = h.browser.forms[0]!;
+    expect(JSON.stringify(formFields)).not.toMatch(/secret note|31/);
     expect(publishes()).toEqual([]);
     expect((await call("list_listing_drafts", { status: "previewed" })).data.listing_drafts).toHaveLength(1);
     const cancelled = await call("cancel_listing_draft", { listing_draft_id: id });

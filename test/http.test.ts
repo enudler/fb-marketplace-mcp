@@ -35,14 +35,40 @@ const post = (path: string, body?: unknown, headers: Record<string, string> = {}
 /** Send without a Content-Length, so the server has to count. */
 function chunked(path: string, size: number): Promise<number> {
   return new Promise((resolve, reject) => {
+    let settled = false;
     const req = request(base + path, { method: "POST", headers: { ...auth, "content-type": "application/json" } });
     req.on("response", (res) => {
+      settled = true;
       res.resume();
       resolve(res.statusCode ?? 0);
     });
-    req.on("error", reject);
+    req.on("error", (err) => {
+      if (!settled) reject(err);
+    });
     for (let sent = 0; sent < size; sent += 64 * 1024) req.write("x".repeat(64 * 1024));
     req.end();
+  });
+}
+
+/** Send an oversized body with Content-Length; tolerates EPIPE/ECONNRESET when the server closes early after sending 413. */
+function postOversized(url: string, size: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const req = request(url, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json", "content-length": String(size) },
+    });
+    req.on("response", (res) => {
+      settled = true;
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on("error", (err: NodeJS.ErrnoException) => {
+      if (settled || err.code === "EPIPE" || err.code === "ECONNRESET") return;
+      reject(err);
+    });
+    req.flushHeaders();
+    req.write("x".repeat(Math.min(size, 64 * 1024)));
   });
 }
 
@@ -84,7 +110,7 @@ describe("/mcp", () => {
     const bad = await post("/mcp", "{");
     expect(bad.status).toBe(400);
     expect(((await bad.json()) as any).error.code).toBe(-32700);
-    expect((await post("/mcp", "x".repeat(MAX_BODY_BYTES + 1))).status).toBe(413);
+    expect(await postOversized(base + "/mcp", MAX_BODY_BYTES + 1)).toBe(413);
     expect(await chunked("/mcp", MAX_BODY_BYTES + 64 * 1024)).toBe(413);
   });
 });
@@ -99,7 +125,7 @@ describe("REST", () => {
     expect((await post("/api/v1/items", { title: "x", extra: 1 })).status).toBe(400);
     expect((await post("/api/v1/items", "{")).status).toBe(400);
     expect((await post("/api/v1/items", "{}", { "content-type": "text/plain" })).status).toBe(415);
-    expect((await post("/api/v1/items", "x".repeat(MAX_BODY_BYTES + 1))).status).toBe(413);
+    expect(await postOversized(base + "/api/v1/items", MAX_BODY_BYTES + 1)).toBe(413);
     expect(((await (await get("/api/v1/items?status=draft")).json()) as any).items).toHaveLength(1);
     expect((await get("/api/v1/items?status=bogus")).status).toBe(400);
   });
@@ -214,7 +240,7 @@ describe("message limits", () => {
       );
       expect(res.status).toBe(200);
       expect(big.store.listPhotos(item.id)).toMatchObject([{ size_bytes: photo.length }]);
-      expect((await send("x".repeat(maxMcpBytes(big.config) + 1))).status).toBe(413);
+      expect(await postOversized(url, maxMcpBytes(big.config) + 1)).toBe(413);
     } finally {
       other.closeAllConnections();
       await new Promise((r) => other.close(r));
