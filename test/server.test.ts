@@ -1,7 +1,8 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { LayoutError, NotAuthenticatedError, SendError } from "../src/browser.js";
+import { rmSync } from "node:fs";
+import { LayoutError, NotAuthenticatedError, PublishError, SendError } from "../src/browser.js";
 import type { Env } from "../src/config.js";
 import { createServer } from "../src/server.js";
 import { harness, thread, type Harness } from "./helpers/fakes.js";
@@ -41,7 +42,7 @@ const SEND = { FB_ALLOW_SEND: "1", FB_MIN_SEND_GAP_SECONDS: "0" };
 const sends = () => h.browser.calls.filter((c) => c.startsWith("sendMessage"));
 
 describe("tools", () => {
-  it("lists ten tools with annotations", async () => {
+  it("lists sixteen tools with annotations", async () => {
     const { client } = await connect();
     const { tools } = await client.listTools();
     const hints = Object.fromEntries(
@@ -64,6 +65,12 @@ describe("tools", () => {
       cancel_draft: "FFTF",
       send_draft: "FTFT",
       mark_status: "FTTT",
+      add_item_photo: "FFFF",
+      prepare_listing: "FFFF",
+      list_listing_drafts: "TFTF",
+      cancel_listing_draft: "FFTF",
+      preview_listing_form: "FFTT",
+      publish_listing: "FTFT",
     });
   });
 
@@ -229,5 +236,186 @@ describe("mark_status", () => {
     const archived = await call("mark_status", { item_id: item.id, status: "archived" });
     expect(archived.data.facebook_updated).toBe(false);
     expect((await call("mark_status", { item_id: "nope", status: "sold" })).data.error.code).toBe("not_found");
+  });
+});
+
+const PUBLISH = { FB_ALLOW_PUBLISH: "1" };
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString("base64");
+const publishes = () => h.browser.calls.filter((c) => c.startsWith("publishListing"));
+
+async function makeListing(call: Call, over: Record<string, unknown> = {}) {
+  const { item } = (
+    await call("save_item", {
+      title: "Blue chair",
+      description: "Solid",
+      asking_price: 40,
+      min_price: 31,
+      notes: "secret note",
+      pickup_area: "Example City",
+    })
+  ).data;
+  await call("add_item_photo", { item_id: item.id, data_base64: JPEG, filename: "../../evil.sh" });
+  const { data } = await call("prepare_listing", {
+    item_id: item.id,
+    category: "Furniture",
+    condition: "used_good",
+    ...over,
+  });
+  return { itemId: item.id as string, id: data.listing_draft_id as string, data };
+}
+
+describe("add_item_photo", () => {
+  it("stores by magic bytes under a server-chosen name", async () => {
+    const { call } = await connect();
+    const { item } = (await call("save_item", { title: "Lamp" })).data;
+    const added = await call("add_item_photo", {
+      item_id: item.id,
+      data_base64: `${JPEG.slice(0, 4)}\n${JPEG.slice(4)}`,
+      filename: "/etc/passwd.png",
+    });
+    expect(added.data).toMatchObject({ mime_type: "image/jpeg", size_bytes: 4, position: 1, photo_count: 1 });
+    expect(h.store.listPhotos(item.id)[0]?.file_path).toMatch(new RegExp(`^photos/${item.id}/[0-9a-f-]{36}\\.jpg$`));
+  });
+
+  it("refuses bad base64, other types, oversized files, unknown items and an eleventh photo", async () => {
+    const { call } = await connect({ FB_MAX_PHOTO_BYTES: "1024" });
+    const { item } = (await call("save_item", { title: "Lamp" })).data;
+    const add = (data_base64: string, item_id = item.id) => call("add_item_photo", { item_id, data_base64 });
+    for (const bad of ["not base64!", `data:image/jpeg;base64,${JPEG}`, "abc"]) {
+      expect((await add(bad)).data.error.code).toBe("invalid_photo");
+    }
+    expect((await add(Buffer.from("GIF89a").toString("base64"))).data.error.reason).toBe("unsupported_type");
+    const big = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(1022)]).toString("base64");
+    expect((await add(big)).data.error.reason).toBe("too_large");
+    expect((await add("A".repeat(10_000))).isError).toBe(true);
+    expect((await add(JPEG, "nope")).data.error.code).toBe("not_found");
+    expect(h.store.listPhotos(item.id)).toEqual([]);
+    for (let i = 0; i < 10; i++) expect((await add(JPEG)).isError).toBe(false);
+    expect((await add(JPEG)).data.error.code).toBe("photo_limit");
+  });
+});
+
+describe("listing tools", () => {
+  it("takes defaults from the item and never passes private fields to the browser", async () => {
+    const { call } = await connect();
+    const { id, data } = await makeListing(call);
+    expect(data).toMatchObject({
+      title: "Blue chair",
+      price: 40,
+      description: "Solid",
+      location: "Example City",
+      currency: "USD",
+      photo_count: 1,
+      expires_at: "2030-01-16T12:00:00.000Z",
+    });
+    const preview = await call("preview_listing_form", { listing_draft_id: id });
+    expect(preview.data).toMatchObject({ status: "previewed" });
+    expect(preview.content[1]).toMatchObject({ type: "image", mimeType: "image/png", data: "cG5n" });
+    expect(Object.keys(h.browser.forms[0]!).sort()).toEqual(
+      ["category", "condition", "description", "location", "photoPaths", "price", "title"].sort(),
+    );
+    expect(JSON.stringify(h.browser.forms)).not.toMatch(/secret note|31/);
+    expect(publishes()).toEqual([]);
+    expect((await call("list_listing_drafts", { status: "previewed" })).data.listing_drafts).toHaveLength(1);
+    const cancelled = await call("cancel_listing_draft", { listing_draft_id: id });
+    expect(cancelled.data.listing_draft).toMatchObject({ status: "cancelled", photo_count: 1 });
+    expect((await call("preview_listing_form", { listing_draft_id: id })).data.error.code).toBe("draft_not_pending");
+  });
+
+  it("refuses to prepare without a price or a photo", async () => {
+    const { call } = await connect();
+    const prepare = async (item_id: string, price?: number) =>
+      (await call("prepare_listing", { item_id, category: "Furniture", condition: "new", price })).data.error;
+    const { item } = (await call("save_item", { title: "Lamp" })).data;
+    expect((await prepare(item.id)).message).toContain("price");
+    expect((await prepare(item.id, 5)).message).toContain("photos");
+    expect((await prepare("nope", 5)).code).toBe("not_found");
+  });
+
+  it("leaves the draft unchanged when the preview fails", async () => {
+    const { call } = await connect();
+    const { id } = await makeListing(call);
+    h.browser.failures.previewListingForm = new LayoutError("changed");
+    expect((await call("preview_listing_form", { listing_draft_id: id })).data.error.code).toBe("layout_unrecognized");
+    expect(h.store.getListingDraft(id)?.status).toBe("pending");
+  });
+});
+
+describe("publish_listing", () => {
+  it("refuses with the switch off", async () => {
+    const { call } = await connect();
+    const { id } = await makeListing(call);
+    const result = await call("publish_listing", { listing_draft_id: id });
+    expect(result.data.error).toMatchObject({ code: "switch_disabled", variable: "FB_ALLOW_PUBLISH" });
+    expect(publishes()).toEqual([]);
+  });
+
+  it.each(["https://www.facebook.com/marketplace/item/77/", null])("lists the item with URL %s", async (url) => {
+    const { call } = await connect(PUBLISH);
+    const { id, itemId } = await makeListing(call);
+    h.store.saveItem({ id: itemId, fb_listing_url: "https://www.facebook.com/marketplace/item/1/" }, h.time.now);
+    h.browser.publishedUrl = url;
+    const result = await call("publish_listing", { listing_draft_id: id, expected_title: "Blue chair" });
+    expect(result.data).toMatchObject({ status: "published", fb_listing_url: url });
+    expect(h.store.getItem(itemId)).toMatchObject({ status: "listed", fb_listing_url: url });
+    expect((await call("publish_listing", { listing_draft_id: id })).data.error.code).toBe("draft_not_pending");
+    expect(publishes()).toHaveLength(1);
+    expect(h.store.publishTimestampsSince(new Date(0))).toHaveLength(1);
+  });
+
+  it("calls the browser once for concurrent calls, without photos added after prepare", async () => {
+    const { call } = await connect(PUBLISH);
+    const { id, itemId } = await makeListing(call);
+    await call("add_item_photo", { item_id: itemId, data_base64: JPEG });
+    let release!: () => void;
+    h.browser.publishGate = new Promise((r) => (release = r));
+    const both = Promise.all([1, 2].map(() => call("publish_listing", { listing_draft_id: id })));
+    setTimeout(release, 20);
+    expect((await both).filter((r) => !r.isError)).toHaveLength(1);
+    expect(publishes()).toHaveLength(1);
+    expect(h.browser.forms[0]?.photoPaths).toHaveLength(1);
+  });
+
+  it("refuses before touching the browser", async () => {
+    const { call } = await connect({ ...PUBLISH, FB_MAX_PUBLISHES_PER_DAY: "1" });
+    const code = async (listing_draft_id: string, expected_title?: string) =>
+      (await call("publish_listing", { listing_draft_id, expected_title })).data.error.code;
+    const first = await makeListing(call);
+    const second = await makeListing(call);
+    expect(await code("nope")).toBe("not_found");
+    expect(await code(first.id, "Other")).toBe("title_mismatch");
+    await call("cancel_listing_draft", { listing_draft_id: first.id });
+    expect(await code(first.id)).toBe("draft_not_pending");
+    h.time.now = new Date("2030-01-15T23:00:00Z");
+    expect(await code(second.id)).toBe("outside_send_window");
+    h.time.now = new Date("2030-01-15T13:00:00Z");
+    const third = await makeListing(call);
+    const path = h.store.photoPathsForDraft(h.store.getListingDraft(third.id)!)[0]!;
+    rmSync(path);
+    expect(await code(third.id)).toBe("invalid_input");
+    expect(publishes()).toEqual([]);
+    await call("publish_listing", { listing_draft_id: second.id });
+    const fourth = await makeListing(call);
+    expect(await code(fourth.id)).toBe("rate_limited");
+    h.time.now = new Date("2030-01-17T12:00:00Z");
+    expect(await code(fourth.id)).toBe("draft_expired");
+    expect(publishes()).toHaveLength(1);
+  });
+
+  it.each([
+    [new PublishError("no form", "not_sent"), "publish_failed", "not_sent", 0],
+    [new PublishError("no confirmation", "unknown"), "publish_failed", "unknown", 1],
+    [new Error("crash"), "publish_failed", "unknown", 1],
+    [new NotAuthenticatedError({ authenticated: false } as never), "not_authenticated", undefined, 0],
+  ])("marks the draft failed on %s", async (failure, code, delivery, logged) => {
+    const { call } = await connect(PUBLISH);
+    const { id, itemId } = await makeListing(call);
+    h.browser.failures.publishListing = failure;
+    const result = await call("publish_listing", { listing_draft_id: id });
+    expect(result.data.error.code).toBe(code);
+    expect(result.data.error.delivery).toBe(delivery);
+    expect(h.store.getListingDraft(id)?.status).toBe("failed");
+    expect(h.store.getItem(itemId)?.status).toBe("draft");
+    expect(h.store.publishTimestampsSince(new Date(0))).toHaveLength(logged);
   });
 });

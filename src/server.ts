@@ -2,11 +2,20 @@ import { randomBytes } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import { errorText, LayoutError, NotAuthenticatedError, SendError, type BrowserAdapter } from "./browser.js";
+import {
+  errorText,
+  LayoutError,
+  NotAuthenticatedError,
+  PublishError,
+  SendError,
+  type BrowserAdapter,
+  type ListingCondition,
+  type ListingFormInput,
+} from "./browser.js";
 import type { Config } from "./config.js";
-import { checkFloorPrice, detectScamSignals, isWithinSendWindow } from "./policy.js";
-import { draftStatus, id, itemStatus, saveItemShape, threadId } from "./schemas.js";
-import { AppError, assertSendable, type Store, type Thread } from "./store.js";
+import { checkFloorPrice, detectScamSignals, isWithinSendWindow, validatePhotoBuffer } from "./policy.js";
+import { condition, draftStatus, id, itemStatus, listingStatus, saveItemShape, threadId } from "./schemas.js";
+import { AppError, assertPublishable, assertSendable, type ListingDraft, type Store, type Thread } from "./store.js";
 import { VERSION } from "./version.js";
 
 export interface Deps {
@@ -49,6 +58,8 @@ function errorResult(error: unknown): CallToolResult {
     body = { code: "not_authenticated", message: error.message, session: error.session };
   } else if (error instanceof SendError) {
     body = { code: "send_failed", message: error.message, delivery: error.delivery };
+  } else if (error instanceof PublishError) {
+    body = { code: "publish_failed", message: error.message, delivery: error.delivery };
   } else if (error instanceof LayoutError) body = { code: "layout_unrecognized", message: error.message };
   else body = { code: "browser_error", message: errorText(error) };
   return { ...json({ error: body }), isError: true };
@@ -79,6 +90,15 @@ function requireSwitch(on: boolean, name: string): void {
   }
 }
 
+/** Strict base64: `Buffer.from` silently skips what it does not understand. */
+function decodeBase64(data: string): Buffer {
+  const clean = data.replace(/\s+/g, "");
+  if (clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    throw new AppError("invalid_photo", "data_base64 is not valid base64 (send the bytes only, no data: prefix)");
+  }
+  return Buffer.from(clean, "base64");
+}
+
 /** A new server per request (HTTP) or per process (stdio); store and browser are shared. */
 export function createServer({ config, store, browser, clock }: Deps): McpServer {
   const server = new McpServer({ name: "fb-marketplace-mcp", version: VERSION });
@@ -94,6 +114,17 @@ export function createServer({ config, store, browser, clock }: Deps): McpServer
     item_id: thread.item_id,
   });
   const matchedItem = (thread: Thread) => (thread.item_id ? store.getItem(thread.item_id) : null);
+  const formInput = (draft: ListingDraft, photoPaths: string[]): ListingFormInput => ({
+    title: draft.title,
+    price: draft.price,
+    category: draft.category,
+    condition: draft.condition as ListingCondition,
+    description: draft.description,
+    location: draft.location,
+    photoPaths,
+  });
+  // Room for the line breaks of wrapped base64.
+  const maxBase64Chars = Math.ceil(config.maxPhotoBytes / 3) * 4 + Math.ceil(config.maxPhotoBytes / 32) + 1024;
 
   server.registerTool(
     "session_status",
@@ -335,6 +366,184 @@ export function createServer({ config, store, browser, clock }: Deps): McpServer
         facebookUpdated = true;
       }
       return json({ item: store.setItemStatus(item_id, status, clock()), facebook_updated: facebookUpdated });
+    }),
+  );
+
+  server.registerTool(
+    "add_item_photo",
+    {
+      description:
+        `Add a JPEG, PNG or WebP photo (base64, at most ${config.maxPhotoBytes} bytes) to an item. ` +
+        "An item holds up to 10 photos; downscale large ones first.",
+      inputSchema: {
+        item_id: id,
+        data_base64: z.string().max(maxBase64Chars),
+        filename: z.string().max(255).optional(),
+      },
+      annotations: hints(false, false, false, false),
+    },
+    // `filename` is accepted for convenience only: it never reaches a path.
+    guard(async ({ item_id, data_base64 }) => {
+      const data = decodeBase64(data_base64);
+      const type = validatePhotoBuffer(data, config.maxPhotoBytes);
+      if (!type.ok) throw new AppError("invalid_photo", `photo refused: ${type.reason}`, { reason: type.reason });
+      const photo = store.addPhoto(item_id, data, type, clock());
+      return json({
+        photo_id: photo.id,
+        item_id: photo.item_id,
+        mime_type: photo.mime_type,
+        size_bytes: photo.size_bytes,
+        position: photo.position,
+        photo_count: store.listPhotos(item_id).length,
+      });
+    }),
+  );
+
+  server.registerTool(
+    "prepare_listing",
+    {
+      description:
+        "Save a pending listing draft for an item with photos. Nothing is published. Omitted title, price, " +
+        "description and location come from the item. Preview it with preview_listing_form.",
+      inputSchema: {
+        item_id: id,
+        category: z.string().trim().min(1).max(100),
+        condition,
+        title: z.string().trim().min(1).max(200).optional(),
+        price: z.number().nonnegative().optional(),
+        description: z.string().max(5000).optional(),
+        location: z.string().max(200).optional(),
+      },
+      annotations: hints(false, false, false, false),
+    },
+    guard(async (input) => {
+      const item = store.getItem(input.item_id);
+      if (!item) throw new AppError("not_found", "item not found");
+      // Only public fields: `min_price` and `notes` must never reach Facebook.
+      const price = input.price ?? item.asking_price;
+      if (price === null) {
+        throw new AppError("invalid_input", "price is required: the item has no asking_price");
+      }
+      const draft = store.createListingDraft(
+        {
+          item_id: item.id,
+          title: input.title ?? item.title,
+          price,
+          currency: item.currency,
+          category: input.category,
+          condition: input.condition,
+          description: (input.description ?? item.description) || null,
+          location: (input.location ?? item.pickup_area)?.trim() || null,
+          ttlHours: config.draftTtlHours,
+        },
+        clock(),
+      );
+      return json({
+        listing_draft_id: draft.id,
+        photo_count: draft.photo_count,
+        expires_at: draft.expires_at,
+        title: draft.title,
+        price: draft.price,
+        currency: draft.currency,
+        category: draft.category,
+        condition: draft.condition,
+        description: draft.description,
+        location: draft.location,
+      });
+    }),
+  );
+
+  server.registerTool(
+    "list_listing_drafts",
+    {
+      description: "List listing drafts.",
+      inputSchema: { status: listingStatus.optional(), item_id: id.optional() },
+      annotations: hints(true, false, true, false),
+    },
+    guard(async (filter) => {
+      store.expireStaleListingDrafts(clock());
+      return json({ listing_drafts: store.listListingDrafts(filter) });
+    }),
+  );
+
+  server.registerTool(
+    "cancel_listing_draft",
+    {
+      description: "Cancel a pending or previewed listing draft.",
+      inputSchema: { listing_draft_id: id },
+      annotations: hints(false, false, true, false),
+    },
+    guard(async ({ listing_draft_id }) => {
+      store.expireStaleListingDrafts(clock());
+      return json({ listing_draft: store.cancelListingDraft(listing_draft_id) });
+    }),
+  );
+
+  server.registerTool(
+    "preview_listing_form",
+    {
+      description:
+        "Fill the Facebook create-listing form for a draft and return a screenshot. Never publishes. " +
+        "Show the screenshot to the human.",
+      inputSchema: { listing_draft_id: id },
+      annotations: hints(false, false, true, true),
+    },
+    guard(async ({ listing_draft_id }) => {
+      store.expireStaleListingDrafts(clock());
+      const draft = store.getListingDraft(listing_draft_id);
+      assertPublishable(draft, clock());
+      const { screenshot_base64 } = await browser.previewListingForm(formInput(draft, store.photoPathsForDraft(draft)));
+      const previewed = store.markPreviewed(draft.id, clock());
+      const result = json({ listing_draft_id: draft.id, status: previewed.status, expires_at: previewed.expires_at });
+      result.content.push({ type: "image", data: screenshot_base64, mimeType: "image/png" });
+      return result;
+    }),
+  );
+
+  server.registerTool(
+    "publish_listing",
+    {
+      description:
+        "Publish a listing draft, once. Only after the human approved the preview. Requires FB_ALLOW_PUBLISH. " +
+        "If the call times out, check list_listing_drafts and do not prepare a new draft until the outcome is known.",
+      inputSchema: { listing_draft_id: id, expected_title: z.string().optional() },
+      annotations: hints(false, true, false, true),
+    },
+    guard(async ({ listing_draft_id, expected_title }) => {
+      requireSwitch(config.allowPublish, "FB_ALLOW_PUBLISH");
+      store.expireStaleListingDrafts(clock());
+      const pending = store.getListingDraft(listing_draft_id);
+      assertPublishable(pending, clock(), expected_title);
+      if (!isWithinSendWindow(clock(), config.sendHours, config.timezone)) {
+        throw new AppError("outside_send_window", `publishing is allowed only ${config.sendHours} (${config.timezone})`);
+      }
+      const photoPaths = store.photoPathsForDraft(pending);
+      const draft = store.claimForPublish(listing_draft_id, {
+        now: clock(),
+        expectedTitle: expected_title,
+        maxPerDay: config.maxPublishesPerDay,
+      });
+      let url: string | null;
+      try {
+        url = (await browser.publishListing(formInput(draft, photoPaths))).fb_listing_url;
+      } catch (error) {
+        const delivery =
+          error instanceof NotAuthenticatedError
+            ? "not_sent"
+            : error instanceof PublishError
+              ? error.delivery
+              : "unknown";
+        store.failPublish(draft.id, errorText(error), delivery);
+        if (error instanceof NotAuthenticatedError) throw error;
+        throw new PublishError(errorText(error), delivery);
+      }
+      const published = store.completePublish(draft.id, url, clock());
+      return json({
+        listing_draft_id: draft.id,
+        status: published.status,
+        published_at: published.published_at,
+        fb_listing_url: published.fb_listing_url,
+      });
     }),
   );
 

@@ -2,7 +2,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserContext } from "playwright-core";
-import type { BrowserAdapter, SessionStatus, ThreadMessage, ThreadSummary } from "../../src/browser.js";
+import type {
+  BrowserAdapter,
+  ListingFormInput,
+  SessionStatus,
+  ThreadMessage,
+  ThreadSummary,
+} from "../../src/browser.js";
 import { loadConfig, type Env } from "../../src/config.js";
 import type { Deps } from "../../src/server.js";
 import { Store } from "../../src/store.js";
@@ -41,6 +47,9 @@ export class FakeAdapter implements BrowserAdapter {
   /** When set, the named method rejects with this error. */
   failures: Partial<Record<keyof BrowserAdapter, Error>> = {};
   sendGate: Promise<void> | undefined;
+  publishGate: Promise<void> | undefined;
+  forms: ListingFormInput[] = [];
+  publishedUrl: string | null = "https://www.facebook.com/marketplace/item/77/";
 
   private record(method: keyof BrowserAdapter, detail = ""): void {
     this.calls.push(detail ? `${method}:${detail}` : method);
@@ -66,6 +75,17 @@ export class FakeAdapter implements BrowserAdapter {
   }
   async markListingStatus(url: string, status: string) {
     this.record("markListingStatus", `${url}:${status}`);
+  }
+  async previewListingForm(input: ListingFormInput) {
+    this.forms.push(input);
+    this.record("previewListingForm", input.title);
+    return { screenshot_base64: "cG5n" };
+  }
+  async publishListing(input: ListingFormInput) {
+    this.forms.push(input);
+    this.record("publishListing", input.title);
+    await this.publishGate;
+    return { fb_listing_url: this.publishedUrl };
   }
   async close() {
     this.record("close");
@@ -122,6 +142,28 @@ export class FakeFacebook {
   onWait: (() => void) | undefined;
   private closeListener: (() => void) | undefined;
 
+  // The create-listing form.
+  files: string[] = [];
+  fields: Record<string, string> = {};
+  categories = ["Furniture"];
+  locations = ["Example City"];
+  /** Which combobox is open. */
+  openList: string | null = null;
+  /** How the category and condition pickers render: their container and the role of each entry. */
+  pickerRole: "listbox" | "menu" | "dialog" = "listbox";
+  itemRole: "option" | "menuitem" | "button" = "option";
+  /** The whole create form sits in a dialog. */
+  formInDialog = false;
+  descriptionHidden = false;
+  /** Uploads finish: Next and Publish become enabled. */
+  uploaded = true;
+  /** Clicks on Next before Publish shows up. */
+  steps = 1;
+  /** Rewrites what a field keeps, like a length limit. */
+  transform: ((field: string, value: string) => string) | undefined;
+  /** What Publish does. By default it lands on the new listing. */
+  onPublish: (() => void) | undefined;
+
   act(action: string): void {
     this.actions.push(action);
     if (this.failOn && action.startsWith(this.failOn)) throw new Error(`timeout: ${action}\ncall log`);
@@ -143,8 +185,8 @@ export class FakeFacebook {
       },
       waitForTimeout: async () => this.onWait?.(),
       screenshot: async () => Buffer.from("png"),
-      locator: () => this.locator("password"),
-      getByRole: (role: string, opts?: { name?: RegExp }) => this.byRole(role, opts?.name),
+      locator: (selector: string) => this.locator(selector.includes("file") ? "file" : "password"),
+      getByRole: (role: string, opts?: { name?: RegExp }) => this.pageRole(role, opts?.name),
     };
     const context = {
       pages: () => [page],
@@ -162,6 +204,47 @@ export class FakeFacebook {
     return context as unknown as BrowserContext;
   };
 
+  private pageRole(role: string, name?: RegExp): unknown {
+    const matches = (labels: string[]) => labels.find((l) => name === undefined || name.test(l));
+    if (role === "textbox" || role === "combobox") {
+      const field = matches(["Title", "Price", "Category", "Condition", "Description", "Location"]);
+      if (field) return this.locator(`field ${field}`);
+    }
+    if (role === "listbox" || role === "menu" || role === "dialog") return this.locator(role);
+    // Page-wide lookups see the picker entries and the form's own buttons alike.
+    if (role === "option") return this.entry(role, name);
+    if (role === "button") {
+      const form = matches(["Next", "Publish", "More details", "Save draft"]);
+      if (form) return this.locator(`form ${form}`);
+    }
+    if (role === "link") return this.locator("link");
+    return this.byRole(role, name);
+  }
+
+  /** An entry of the open picker, or a locator that matches nothing. */
+  private entry(role: string, name?: RegExp): unknown {
+    const offered =
+      this.openList === "Category"
+        ? this.categories
+        : this.openList === "Condition"
+          ? ["New", "Used - Like New", "Used - Good", "Used - Fair"]
+          : this.openList === "Location"
+            ? this.locations
+            : [];
+    const itemRole = this.openList === "Location" ? "option" : this.itemRole;
+    const found = role === itemRole ? offered.find((l) => name === undefined || name.test(l)) : undefined;
+    return this.locator(`option ${found}`);
+  }
+
+  /** Inside a listbox, menu or dialog. The create form is in a dialog only with `formInDialog`. */
+  private within(container: string, role: string, name?: RegExp): unknown {
+    const pickerRole = this.openList === "Location" ? "listbox" : this.pickerRole;
+    if (this.openList && container === pickerRole) return this.entry(role, name);
+    if (container !== "dialog") return this.locator("option undefined");
+    if (this.formInDialog) return this.pageRole(role, name);
+    return this.byRole(role, name);
+  }
+
   private byRole(role: string, name?: RegExp): unknown {
     if (role === "button") {
       const labels = ["Confirm", "Mark as sold", "Mark as pending", "Mark as available"];
@@ -170,10 +253,37 @@ export class FakeFacebook {
     return this.locator(role);
   }
 
-  private locator(kind: string): unknown {
+  /** `a.or(b)`: acts on `a` when it is visible, else on `b`. */
+  private either(a: any, b: any): any {
+    const pick = async () => ((await a.isVisible()) ? a : b);
+    const combined = {
+      first: () => combined,
+      or: (other: any) => this.either(combined, other),
+      filter: () => this.either(a.filter(), b.filter()),
+      getByRole: (role: string, opts?: { name?: RegExp }) =>
+        this.either(a.getByRole(role, opts), b.getByRole(role, opts)),
+      isVisible: async () => (await pick()).isVisible(),
+      click: async () => (await pick()).click(),
+    };
+    return combined;
+  }
+
+  private locator(kind: string): any {
+    const isContainer = kind === "listbox" || kind === "menu" || kind === "dialog";
+    const field = kind.startsWith("field ") ? kind.slice(6) : null;
     const self = {
       first: () => self,
-      getByRole: (role: string, opts?: { name?: RegExp }) => this.byRole(role, opts?.name),
+      or: (other: any) => this.either(self, other),
+      // Only used to drop the dialog that holds the form.
+      filter: () => (kind === "dialog" && this.formInDialog ? this.locator("option undefined") : self),
+      setInputFiles: async (paths: string[]) => {
+        this.act(`upload ${paths.length}`);
+        this.files = paths;
+      },
+      inputValue: async () => this.fields[field ?? ""] ?? "",
+      isEnabled: async () => this.uploaded,
+      getByRole: (role: string, opts?: { name?: RegExp }) =>
+        isContainer ? this.within(kind, role, opts?.name) : this.byRole(role, opts?.name),
       getByText: () => this.locator("empty"),
       getAttribute: async () => this.logLabel,
       allInnerTexts: async () => (kind === "heading" ? this.headings : [...this.rows]),
@@ -185,6 +295,12 @@ export class FakeFacebook {
           })),
         ),
       isVisible: async () => {
+        if (field) return field !== "Description" || !this.descriptionHidden;
+        if (kind.startsWith("option ")) return kind !== "option undefined";
+        if (kind === "form Next") return this.steps > 0;
+        if (kind === "form Publish") return this.steps === 0;
+        if (kind === "form More details") return this.descriptionHidden;
+        if (kind === "form Save draft") return true;
         if (kind === "password") return this.password;
         if (kind === "empty") return this.emptyInbox;
         if (kind === "grid") return this.logLabel !== null;
@@ -193,12 +309,27 @@ export class FakeFacebook {
       },
       click: async () => {
         this.act(`click ${kind}`);
-        if (kind === "button Confirm") {
+        if (field) this.openList = field;
+        else if (kind.startsWith("option ")) {
+          if (this.openList) this.fields[this.openList] = kind.slice(7);
+          this.openList = null;
+        } else if (kind === "form More details") this.descriptionHidden = false;
+        else if (kind === "form Next") this.steps--;
+        else if (kind === "form Publish") {
+          if (this.onPublish) this.onPublish();
+          else this.url = "https://www.facebook.com/marketplace/item/500/";
+        } else if (kind === "button Confirm") {
           this.dialog = false;
           this.buttons = new Set(["Mark as available"]);
         } else if (kind.startsWith("button ")) this.dialog = true;
       },
       fill: async (value: string) => {
+        if (field) {
+          this.act(`fill ${field}`);
+          this.fields[field] = this.transform?.(field, value) ?? value;
+          if (field === "Location") this.openList = "Location";
+          return;
+        }
         this.composer = value;
       },
       pressSequentially: async (value: string) => {

@@ -3,8 +3,8 @@ info:
   title: fb-marketplace-mcp HTTP API
   version: 0.1.0
   description: >-
-    Health, MCP Streamable HTTP endpoint, and REST status/item/draft endpoints for fb-marketplace-mcp.
-    There is deliberately no REST endpoint that sends a message.
+    Health, MCP Streamable HTTP endpoint, and REST status/item/draft/listing endpoints for fb-marketplace-mcp.
+    There is deliberately no REST endpoint that sends a message or publishes a listing.
     Every path except `GET /healthz` requires the bearer token; unknown paths answer 401 without it and 404 with it.
     A known path called with another method answers 405 with an `Allow` header.
 servers:
@@ -26,7 +26,10 @@ paths:
                 example: ok
   /mcp:
     post:
-      summary: Stateless Streamable HTTP MCP endpoint (JSON responses, body up to 1 MiB)
+      summary: Stateless Streamable HTTP MCP endpoint (JSON responses)
+      description: >-
+        The body may be up to the larger of 1 MiB and the base64 size of FB_MAX_PHOTO_BYTES plus 64 KiB
+        (about 13.4 MiB by default), so that `add_item_photo` fits.
       requestBody:
         required: true
         content:
@@ -210,6 +213,75 @@ paths:
                 $ref: "#/components/schemas/Error"
         "500":
           $ref: "#/components/responses/InternalError"
+  /api/v1/listings:
+    get:
+      summary: List listing drafts
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/ListingDraftStatus"
+        - name: item_id
+          in: query
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      responses:
+        "200":
+          description: Listing drafts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [listing_drafts]
+                properties:
+                  listing_drafts:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ListingDraft"
+        "400":
+          $ref: "#/components/responses/InvalidInput"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api/v1/listings/{id}/cancel:
+    post:
+      summary: Cancel a pending or previewed listing draft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Listing draft cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [listing_draft]
+                properties:
+                  listing_draft:
+                    $ref: "#/components/schemas/ListingDraft"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          description: The listing draft is not pending or previewed (`draft_not_pending`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          $ref: "#/components/responses/InternalError"
 components:
   securitySchemes:
     bearerAuth:
@@ -250,7 +322,8 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
     TooLarge:
-      description: Body larger than 1 MiB (`payload_too_large`)
+      description: >-
+        Body larger than the limit of the route: 1 MiB for REST, more for `/mcp` (`payload_too_large`)
       content:
         application/json:
           schema:
@@ -303,6 +376,50 @@ components:
     DraftStatus:
       type: string
       enum: [pending, sending, sent, cancelled, failed, expired]
+    ListingDraftStatus:
+      type: string
+      enum: [pending, previewed, publishing, published, cancelled, failed, expired]
+    ListingDraft:
+      type: object
+      required:
+        - id
+        - item_id
+        - title
+        - price
+        - currency
+        - category
+        - condition
+        - description
+        - location
+        - status
+        - fb_listing_url
+        - error
+        - created_at
+        - expires_at
+        - published_at
+        - claimed_at
+        - photo_count
+      properties:
+        id: { type: string }
+        item_id: { type: string }
+        title: { type: string }
+        price: { type: number }
+        currency: { type: string }
+        category: { type: string }
+        condition:
+          type: string
+          enum: [new, used_like_new, used_good, used_fair]
+        description: { type: [string, "null"] }
+        location: { type: [string, "null"] }
+        status:
+          $ref: "#/components/schemas/ListingDraftStatus"
+        fb_listing_url: { type: [string, "null"] }
+        error: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        published_at: { type: [string, "null"], format: date-time }
+        claimed_at: { type: [string, "null"], format: date-time }
+        photo_count: { type: integer }
     Item:
       type: object
       required:
@@ -422,14 +539,17 @@ components:
             open: { type: boolean }
         rate:
           type: object
-          required: [sent_last_hour, max_per_hour, min_gap_seconds]
+          required: [sent_last_hour, max_per_hour, min_gap_seconds, publishes_last_24h, max_publishes_per_day]
           properties:
             sent_last_hour: { type: integer }
             max_per_hour: { type: integer }
             min_gap_seconds: { type: integer }
+            publishes_last_24h: { type: integer }
+            max_publishes_per_day: { type: integer }
         counts:
           type: object
-          required: [items, pending_drafts]
+          required: [items, pending_drafts, pending_listing_drafts]
           properties:
             items: { type: integer }
             pending_drafts: { type: integer }
+            pending_listing_drafts: { type: integer, description: Pending plus previewed }

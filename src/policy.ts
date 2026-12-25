@@ -140,3 +140,37 @@ export function detectScamSignals(text: string): ScamFlag[] {
   if (hasForeignLink && !flags.includes("off_platform_link")) flags.unshift("off_platform_link");
   return flags;
 }
+
+const DAY_MS = 86_400_000;
+
+export type PublishLimitResult = { allowed: true } | { allowed: false; retryAfterMs: number };
+
+/** Rolling 24 hour window. A cap of 0 blocks everything. */
+export function checkPublishLimit(
+  recentPublishTimestampsMs: number[],
+  nowMs: number,
+  maxPerDay: number,
+): PublishLimitResult {
+  const inDay = recentPublishTimestampsMs.filter((ts) => ts > nowMs - DAY_MS).sort((a, b) => a - b);
+  if (maxPerDay > 0 && inDay.length < maxPerDay) return { allowed: true };
+  const blocking = maxPerDay > 0 ? inDay[inDay.length - maxPerDay] : undefined;
+  return { allowed: false, retryAfterMs: blocking === undefined ? DAY_MS : blocking + DAY_MS - nowMs };
+}
+
+export type PhotoValidation =
+  | { ok: true; mimeType: "image/jpeg" | "image/png" | "image/webp"; ext: "jpg" | "png" | "webp" }
+  | { ok: false; reason: "empty" | "too_large" | "unsupported_type" };
+
+/** The type comes from the magic bytes, never from a file name. */
+export function validatePhotoBuffer(buf: Buffer, maxBytes: number): PhotoValidation {
+  if (buf.length === 0) return { ok: false, reason: "empty" };
+  if (buf.length > maxBytes) return { ok: false, reason: "too_large" };
+  const has = (offset: number, bytes: number[]) => bytes.every((byte, i) => buf[offset + i] === byte);
+  if (has(0, [0xff, 0xd8, 0xff])) return { ok: true, mimeType: "image/jpeg", ext: "jpg" };
+  if (has(0, [0x89, 0x50, 0x4e, 0x47])) return { ok: true, mimeType: "image/png", ext: "png" };
+  // "RIFF" <size> "WEBP"
+  if (has(0, [0x52, 0x49, 0x46, 0x46]) && has(8, [0x57, 0x45, 0x42, 0x50])) {
+    return { ok: true, mimeType: "image/webp", ext: "webp" };
+  }
+  return { ok: false, reason: "unsupported_type" };
+}

@@ -19,6 +19,8 @@ describe("loadConfig", () => {
       maxSendsPerHour: 10,
       minSendGapSeconds: 20,
       draftTtlHours: 24,
+      maxPublishesPerDay: 5,
+      maxPhotoBytes: 10_485_760,
     });
   });
 
@@ -58,5 +60,25 @@ describe("loadConfig", () => {
       if (token) expect(message).not.toContain(token);
     }
     expect(loadConfig({ MCP_TRANSPORT: "http", MCP_AUTH_TOKEN: TOKEN }).authToken).toBe(TOKEN);
+  });
+});
+
+describe("publish and photo settings", () => {
+  it("has safe defaults", () => {
+    expect(loadConfig({})).toMatchObject({
+      allowPublish: false,
+      maxPublishesPerDay: 5,
+      maxPhotoBytes: 10_485_760,
+    });
+    expect(loadConfig({ FB_MAX_PUBLISHES_PER_DAY: "0" }).maxPublishesPerDay).toBe(0);
+  });
+
+  it.each([
+    ["FB_MAX_PHOTO_BYTES", "1023"],
+    ["FB_MAX_PHOTO_BYTES", "2048.5"],
+    ["FB_MAX_PUBLISHES_PER_DAY", "-1"],
+    ["FB_MAX_PUBLISHES_PER_DAY", "1.5"],
+  ])("rejects %s=%s", (name, value) => {
+    expect(() => loadConfig({ [name]: value })).toThrow(name);
   });
 });
