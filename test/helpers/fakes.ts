@@ -149,6 +149,11 @@ export class FakeFacebook {
   locations = ["Example City"];
   /** Which combobox is open. */
   openList: string | null = null;
+  /** How the category and condition pickers render: their container and the role of each entry. */
+  pickerRole: "listbox" | "menu" | "dialog" = "listbox";
+  itemRole: "option" | "menuitem" | "button" = "option";
+  /** The whole create form sits in a dialog. */
+  formInDialog = false;
   descriptionHidden = false;
   /** Uploads finish: Next and Publish become enabled. */
   uploaded = true;
@@ -205,22 +210,38 @@ export class FakeFacebook {
       const field = matches(["Title", "Price", "Category", "Condition", "Description", "Location"]);
       if (field) return this.locator(`field ${field}`);
     }
-    if (role === "option") {
-      const offered =
-        this.openList === "Category"
-          ? this.categories
-          : this.openList === "Condition"
-            ? ["New", "Used - Like New", "Used - Good", "Used - Fair"]
-            : this.openList === "Location"
-              ? this.locations
-              : [];
-      return this.locator(`option ${matches(offered)}`);
-    }
+    if (role === "listbox" || role === "menu" || role === "dialog") return this.locator(role);
+    // Page-wide lookups see the picker entries and the form's own buttons alike.
+    if (role === "option") return this.entry(role, name);
     if (role === "button") {
-      const form = matches(["Next", "Publish", "More details"]);
+      const form = matches(["Next", "Publish", "More details", "Save draft"]);
       if (form) return this.locator(`form ${form}`);
     }
     if (role === "link") return this.locator("link");
+    return this.byRole(role, name);
+  }
+
+  /** An entry of the open picker, or a locator that matches nothing. */
+  private entry(role: string, name?: RegExp): unknown {
+    const offered =
+      this.openList === "Category"
+        ? this.categories
+        : this.openList === "Condition"
+          ? ["New", "Used - Like New", "Used - Good", "Used - Fair"]
+          : this.openList === "Location"
+            ? this.locations
+            : [];
+    const itemRole = this.openList === "Location" ? "option" : this.itemRole;
+    const found = role === itemRole ? offered.find((l) => name === undefined || name.test(l)) : undefined;
+    return this.locator(`option ${found}`);
+  }
+
+  /** Inside a listbox, menu or dialog. The create form is in a dialog only with `formInDialog`. */
+  private within(container: string, role: string, name?: RegExp): unknown {
+    const pickerRole = this.openList === "Location" ? "listbox" : this.pickerRole;
+    if (this.openList && container === pickerRole) return this.entry(role, name);
+    if (container !== "dialog") return this.locator("option undefined");
+    if (this.formInDialog) return this.pageRole(role, name);
     return this.byRole(role, name);
   }
 
@@ -232,19 +253,37 @@ export class FakeFacebook {
     return this.locator(role);
   }
 
-  private locator(kind: string): unknown {
+  /** `a.or(b)`: acts on `a` when it is visible, else on `b`. */
+  private either(a: any, b: any): any {
+    const pick = async () => ((await a.isVisible()) ? a : b);
+    const combined = {
+      first: () => combined,
+      or: (other: any) => this.either(combined, other),
+      filter: () => this.either(a.filter(), b.filter()),
+      getByRole: (role: string, opts?: { name?: RegExp }) =>
+        this.either(a.getByRole(role, opts), b.getByRole(role, opts)),
+      isVisible: async () => (await pick()).isVisible(),
+      click: async () => (await pick()).click(),
+    };
+    return combined;
+  }
+
+  private locator(kind: string): any {
+    const isContainer = kind === "listbox" || kind === "menu" || kind === "dialog";
     const field = kind.startsWith("field ") ? kind.slice(6) : null;
     const self = {
       first: () => self,
-      // An option or a button: the fake offers options only.
-      or: () => self,
+      or: (other: any) => this.either(self, other),
+      // Only used to drop the dialog that holds the form.
+      filter: () => (kind === "dialog" && this.formInDialog ? this.locator("option undefined") : self),
       setInputFiles: async (paths: string[]) => {
         this.act(`upload ${paths.length}`);
         this.files = paths;
       },
       inputValue: async () => this.fields[field ?? ""] ?? "",
       isEnabled: async () => this.uploaded,
-      getByRole: (role: string, opts?: { name?: RegExp }) => this.byRole(role, opts?.name),
+      getByRole: (role: string, opts?: { name?: RegExp }) =>
+        isContainer ? this.within(kind, role, opts?.name) : this.byRole(role, opts?.name),
       getByText: () => this.locator("empty"),
       getAttribute: async () => this.logLabel,
       allInnerTexts: async () => (kind === "heading" ? this.headings : [...this.rows]),
@@ -261,6 +300,7 @@ export class FakeFacebook {
         if (kind === "form Next") return this.steps > 0;
         if (kind === "form Publish") return this.steps === 0;
         if (kind === "form More details") return this.descriptionHidden;
+        if (kind === "form Save draft") return true;
         if (kind === "password") return this.password;
         if (kind === "empty") return this.emptyInbox;
         if (kind === "grid") return this.logLabel !== null;

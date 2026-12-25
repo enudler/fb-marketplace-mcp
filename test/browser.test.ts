@@ -401,6 +401,66 @@ describe("previewListingForm", () => {
   });
 });
 
+describe("category and condition pickers", () => {
+  it.each([
+    ["listbox", "option"],
+    ["menu", "menuitem"],
+    ["menu", "button"],
+    ["dialog", "button"],
+  ] as const)("picks from a %s of %s entries", async (pickerRole, itemRole) => {
+    const { fb, adapter } = setup((f) => {
+      f.pickerRole = pickerRole;
+      f.itemRole = itemRole;
+    });
+    await adapter.previewListingForm(FORM);
+    expect(fb.fields.Category).toBe("Furniture");
+    expect(clicked(fb)).toEqual([]);
+  });
+
+  // steps = 0 shows an enabled Publish button, steps = 1 an enabled Next button.
+  it.each([
+    ["Publish", 0],
+    [" publish ", 0],
+    ["Next", 1],
+    ["Post", 0],
+    ["Submit", 0],
+  ])("preview with category %j cannot click a form action", async (category, steps) => {
+    // Refused even when the picker itself offers an entry of that name.
+    for (const categories of [["Furniture"], [category.trim()]]) {
+      const { fb, adapter } = setup((f) => {
+        f.steps = steps;
+        f.categories = categories;
+        f.itemRole = "button";
+      });
+      await expect(adapter.previewListingForm({ ...FORM, category })).rejects.toThrow("name of a form action");
+      expect(fb.actions.filter((a) => a.startsWith("click "))).toEqual([]);
+      expect(fb.url).not.toContain("/marketplace/item/");
+    }
+  });
+
+  it.each([
+    ["a listbox", () => {}],
+    ["a dialog", (f: FakeFacebook) => (f.pickerRole = "dialog")],
+    ["a form inside a dialog", (f: FakeFacebook) => (f.formInDialog = true)],
+  ])("never clicks a form button outside the opened picker, with %s", async (_what, configure) => {
+    const { fb, adapter } = setup((f) => {
+      configure(f);
+      f.itemRole = "button";
+    });
+    await expect(adapter.previewListingForm({ ...FORM, category: "Save draft" })).rejects.toThrow(
+      "category not offered",
+    );
+    expect(fb.actions).not.toContain("click form Save draft");
+  });
+
+  it("publish refuses a reserved category before anything is sent", async () => {
+    const { fb, adapter } = setup((f) => (f.steps = 0));
+    const error = await adapter.publishListing({ ...FORM, category: "Publish" }).catch((e: unknown) => e);
+    expect(error).toMatchObject({ name: "PublishError", delivery: "not_sent" });
+    expect(clicked(fb)).toEqual([]);
+  });
+});
+
 describe("publishListing", () => {
   it("clicks Next and Publish once and takes the URL from the redirect", async () => {
     const { fb, adapter } = setup();

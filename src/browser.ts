@@ -140,6 +140,9 @@ const FORM_LABELS = {
   publish: /^publish$/i,
 };
 
+// Form actions. A picker value with one of these names is never looked up, so it can never be clicked.
+const RESERVED_ACTIONS = /^\s*(publish|next|post|submit)\s*$/i;
+
 export const CONDITION_LABELS: Record<ListingCondition, string> = {
   new: "New",
   used_like_new: "Used - Like New",
@@ -652,8 +655,20 @@ export class PlaywrightBrowserAdapter implements BrowserAdapter {
     return page.getByRole("button", { name }).first();
   }
 
+  /** The opened listbox, menu or dialog. A dialog that holds the whole form is not a picker. */
+  private picker(page: Page): Locator {
+    return page
+      .getByRole("listbox")
+      .or(page.getByRole("menu"))
+      .or(page.getByRole("dialog"))
+      .filter({ hasNot: page.locator(FILE_INPUT) });
+  }
+
   /** Open the create form and fill it. Clicks neither Next nor Publish. */
   private async fillListingForm(page: Page, input: ListingFormInput): Promise<void> {
+    if (RESERVED_ACTIONS.test(input.category)) {
+      throw new Error(`category is the name of a form action: ${input.category.trim()}`);
+    }
     await this.open(page, CREATE_URL);
     await page.locator(FILE_INPUT).first().setInputFiles(input.photoPaths);
 
@@ -673,7 +688,13 @@ export class PlaywrightBrowserAdapter implements BrowserAdapter {
     const pick = async (field: RegExp, value: string, failure: string) => {
       await combobox(field).click();
       const name = exactName(value);
-      const option = page.getByRole("option", { name }).or(page.getByRole("button", { name })).first();
+      // Never search the whole page: the value is caller text and could name any button on the form.
+      const picker = this.picker(page);
+      const option = picker
+        .getByRole("option", { name })
+        .or(picker.getByRole("menuitem", { name }))
+        .or(picker.getByRole("button", { name }))
+        .first();
       await this.choose(page, option, failure);
     };
     await pick(FORM_LABELS.category, input.category, `category not offered by Facebook: ${input.category}`);
@@ -688,7 +709,8 @@ export class PlaywrightBrowserAdapter implements BrowserAdapter {
     if (input.location !== null) {
       const location = singleLine(input.location);
       await combobox(FORM_LABELS.location).fill(location);
-      await this.choose(page, page.getByRole("option").first(), `no location suggestion for: ${location}`);
+      const suggestion = page.getByRole("listbox").getByRole("option").first();
+      await this.choose(page, suggestion, `no location suggestion for: ${location}`);
     }
 
     // Also waits for the photo uploads.
