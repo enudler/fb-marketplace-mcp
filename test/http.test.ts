@@ -74,7 +74,7 @@ describe("/mcp", () => {
     });
     expect(((await init.json()) as any).result.serverInfo.name).toBe("fb-marketplace-mcp");
     const list = await post("/mcp", { jsonrpc: "2.0", id: 2, method: "tools/list" });
-    expect(((await list.json()) as any).result.tools).toHaveLength(10);
+    expect(((await list.json()) as any).result.tools).toHaveLength(16);
   });
 
   it("rejects other methods, bad JSON and large bodies", async () => {
