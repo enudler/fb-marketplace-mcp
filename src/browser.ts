@@ -706,7 +706,7 @@ export class PlaywrightBrowserAdapter implements BrowserAdapter {
     return page.getByRole("link").evaluateAll((elements) =>
       elements.map((element) => ({
         href: element.getAttribute("href"),
-        text: element.getAttribute("aria-label") || (element as HTMLElement).innerText,
+        text: `${element.getAttribute("aria-label") ?? ""} ${(element as HTMLElement).innerText}`,
       })),
     );
   }
